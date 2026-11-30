@@ -1,3 +1,4 @@
+using System.Net.Http.Json;
 using System.IO.Compression;
 using System.Xml;
 using System.Xml.Linq;
@@ -15,15 +16,82 @@ builder.WebHost.UseUrls($"http://0.0.0.0:{port}");
 builder.WebHost.ConfigureKestrel(o=>o.Limits.MaxRequestBodySize=42*1024*1024);
 builder.Services.AddHttpClient("groq", c=>c.Timeout=TimeSpan.FromSeconds(75));
 var app=builder.Build();
-// Private developer preview: no generation unless a server-configured test token is supplied.
-var testToken = Environment.GetEnvironmentVariable("RYZO_TEST_TOKEN");
-app.Use(async (context, next) => {
- if (context.Request.Path == "/health") { await next(context); return; }
- if (string.IsNullOrWhiteSpace(testToken) || testToken.Length < 32) { context.Response.StatusCode=503; return; }
- var supplied=context.Request.Headers["X-Ryzo-Test-Token"].ToString();
- if (!CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(supplied),Encoding.UTF8.GetBytes(testToken))) { context.Response.StatusCode=401; return; }
- await next(context);
+// Preview 8: verify Supabase user sessions before accessing cloud AI.
+var supabaseUrl = (Environment.GetEnvironmentVariable("SUPABASE_URL") ?? "").TrimEnd('/');
+var publishableKey = Environment.GetEnvironmentVariable("SUPABASE_PUBLISHABLE_KEY");
+var secretKey = Environment.GetEnvironmentVariable("SUPABASE_SECRET_KEY");
+var supabase = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+{
+    Timeout = TimeSpan.FromSeconds(20)
+};
+
+app.Use(async (context, next) =>
+{
+    if (context.Request.Path == "/health")
+    {
+        await next(context);
+        return;
+    }
+    if (!Uri.TryCreate(supabaseUrl, UriKind.Absolute, out var uri)
+        || uri.Scheme != "https"
+        || string.IsNullOrWhiteSpace(publishableKey)
+        || string.IsNullOrWhiteSpace(secretKey))
+    {
+        context.Response.StatusCode = 503;
+        return;
+    }
+    if (!AuthenticationHeaderValue.TryParse(context.Request.Headers["Authorization"].ToString(), out var auth)
+        || !string.Equals(auth.Scheme, "Bearer", StringComparison.OrdinalIgnoreCase)
+        || string.IsNullOrWhiteSpace(auth.Parameter))
+    {
+        context.Response.StatusCode = 401;
+        return;
+    }
+    Guid userId;
+    try
+    {
+        using var message = new HttpRequestMessage(HttpMethod.Get, supabaseUrl + "/auth/v1/user");
+        message.Headers.Add("apikey", publishableKey);
+        message.Headers.Authorization = auth;
+        using var response = await supabase.SendAsync(message, context.RequestAborted);
+        if (!response.IsSuccessStatusCode)
+        {
+            context.Response.StatusCode = (int)response.StatusCode is 400 or 401 or 403 ? 401 : 503;
+            return;
+        }
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(context.RequestAborted));
+        if (!document.RootElement.TryGetProperty("id", out var element)
+            || !Guid.TryParse(element.GetString(), out userId))
+        {
+            context.Response.StatusCode = 401;
+            return;
+        }
+    }
+    catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested) { throw; }
+    catch
+    {
+        context.Response.StatusCode = 503;
+        return;
+    }
+    context.Items["RyzoUserId"] = userId;
+    await next(context);
 });
+
+async Task<bool?> ReserveAiUsageAsync(Guid userId, int count, CancellationToken ct)
+{
+    try
+    {
+        using var message = new HttpRequestMessage(HttpMethod.Post, supabaseUrl + "/rest/v1/rpc/reserve_ai_generation");
+        message.Headers.Add("apikey", secretKey!);
+        message.Content = JsonContent.Create(new { p_user_id = userId, p_question_count = count });
+        using var response = await supabase.SendAsync(message, ct);
+        if (!response.IsSuccessStatusCode) return null;
+        return JsonSerializer.Deserialize<bool>(await response.Content.ReadAsStringAsync(ct));
+    }
+    catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+    catch { return null; }
+}
+
 var key=Environment.GetEnvironmentVariable("GROQ_API_KEY");
 var backupKey=Environment.GetEnvironmentVariable("GROQ_API_KEY_2");
 var gate=new SemaphoreSlim(1,1);
@@ -32,7 +100,12 @@ var json=new JsonSerializerOptions(JsonSerializerDefaults.Web);
 var cache=new Dictionary<string,Item[]>();
 const int batchSize=15;
 var progress=new System.Collections.Concurrent.ConcurrentDictionary<string,ProgressState>();
-app.MapGet("/progress/{id}",(string id)=>progress.TryGetValue(id,out var state)?Results.Ok(state):Results.NotFound());
+app.MapGet("/progress/{id}", (string id, HttpContext context) =>
+{
+    if (!Guid.TryParseExact(id, "N", out var requestId)) return Results.NotFound();
+    var owner = (Guid)context.Items["RyzoUserId"]!;
+    return progress.TryGetValue($"{owner}:{requestId:N}", out var state) ? Results.Ok(state) : Results.NotFound();
+});
 app.MapGet("/health",()=>Results.Ok(new {status="ok"}));
 app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, CancellationToken ct)=>{
  if(string.IsNullOrWhiteSpace(key)&&string.IsNullOrWhiteSpace(backupKey)) return Results.Problem("GROQ_API_KEY is not configured.",statusCode:503);
@@ -43,7 +116,13 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
   var form=await request.ReadFormAsync(ct); var files=form.Files.GetFiles("file"); string pasted=form["text"].ToString();
   if(files.Count>8 || files.Any(f=>f.Length<1||f.Length>20*1024*1024) || files.Sum(f=>f.Length)>40*1024*1024 || pasted.Length>200000 || (files.Count==0&&string.IsNullOrWhiteSpace(pasted))) return Results.BadRequest("Choose up to 8 documents, 20 MB each / 40 MB total, or paste text (200,000 characters max).");
   int count=10; if(!string.IsNullOrWhiteSpace(form["count"].ToString()) && (!int.TryParse(form["count"],out count)||count<1||count>60)) return Results.BadRequest("Count must be 1–60.");
-  id=form["requestId"].ToString(); if(Guid.TryParseExact(id,"N",out _)){registered=progress.TryAdd(id,new ProgressState(0,count,"Reading documents",0));}
+  var userId = (Guid)request.HttpContext.Items["RyzoUserId"]!;
+  id=form["requestId"].ToString();
+  if(Guid.TryParseExact(id,"N",out var requestId))
+  {
+      id=$"{userId}:{requestId:N}";
+      registered=progress.TryAdd(id,new ProgressState(0,count,"Reading documents",0));
+  }
   void Report(int done,string phase,double retry=0){if(registered)progress[id]=new ProgressState(done,count,phase,retry>0?DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()+(long)(retry*1000):0);}
   string difficulty=form["difficulty"].ToString(), language=form["language"].ToString();
   if(!new[]{"Mixed","Easy","Medium","Hard"}.Contains(difficulty)||!new[]{"English","Filipino","Document language"}.Contains(language)) return Results.BadRequest("Invalid options.");
@@ -55,10 +134,13 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
     foreach(var unit in Extract(bytes,ext,ct))Add(name+" — "+unit.label,unit.text);
    }
    if(!string.IsNullOrWhiteSpace(pasted)){hash.AppendData(Encoding.UTF8.GetBytes("PASTED:"+pasted));Add("Pasted reviewer text",pasted);}
-   cacheKey=Convert.ToHexString(hash.GetHashAndReset())+":"+count+":"+difficulty+":"+language;
+   cacheKey=$"{userId}:"+Convert.ToHexString(hash.GetHashAndReset())+":"+count+":"+difficulty+":"+language;
    if(cache.TryGetValue(cacheKey,out var saved)){Console.WriteLine("Quiz cache hit.");return Results.Ok(new {questions=saved,warning="Loaded from server cache."});}
   }catch(OperationCanceledException){throw;}catch(InvalidDataException e){return Results.BadRequest(e.Message);}catch{return Results.BadRequest("Unable to read document. Check that it is supported, readable and not encrypted.");}
   if(chunks.Count==0)return Results.BadRequest("No readable text. Scanned documents require OCR first.");
+  var allowed = await ReserveAiUsageAsync(userId, count, ct);
+  if (allowed is null) return Results.Problem("AI usage service unavailable.", statusCode:503);
+  if (allowed == false) return Results.Problem("Daily AI generation limit reached.", statusCode:429);
   var questions=new List<Item>();var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);var client=factory.CreateClient("groq");string warning=""; string activeKey=string.IsNullOrWhiteSpace(key)?backupKey!:key;
   int batches=(count+batchSize-1)/batchSize; int maxAttempts=batches+Math.Min(5,batches);
   for(int batch=0;batch<maxAttempts&&questions.Count<count;batch++){
