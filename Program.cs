@@ -125,6 +125,51 @@ app.MapGet("/progress/{id}", (string id, HttpContext context) =>
     return progress.TryGetValue($"{owner}:{requestId:N}", out var state) ? Results.Ok(state) : Results.NotFound();
 });
 app.MapGet("/health",()=>Results.Ok(new {status="ok"}));
+// v2.0.7: explicit administrator-only hard deletion. Never trust an actor ID from the client.
+var deleteGate207 = new SemaphoreSlim(1,1);
+void DeleteServiceHeaders207(HttpRequestMessage message)
+{
+    message.Headers.Add("apikey",secretKey!);
+    if(secretKey!.StartsWith("eyJ",StringComparison.Ordinal))
+        message.Headers.Authorization = new AuthenticationHeaderValue("Bearer",secretKey);
+}
+async Task<string?> DeleteGuard207(Guid actor, Guid target, string phase, CancellationToken ct)
+{
+    using var req = new HttpRequestMessage(HttpMethod.Post,supabaseUrl+"/rest/v1/rpc/ryzo_admin_delete_guard207");
+    DeleteServiceHeaders207(req);
+    req.Content=JsonContent.Create(new {p_actor=actor,p_target=target,p_phase=phase});
+    using var response=await supabase.SendAsync(req,ct);
+    if(!response.IsSuccessStatusCode) return null;
+    return JsonSerializer.Deserialize<string>(await response.Content.ReadAsStringAsync(ct));
+}
+app.MapPost("/admin/delete-account207", async Task<IResult> (HttpContext context, JsonElement body) =>
+{
+    if(!string.Equals(Environment.GetEnvironmentVariable("RYZO_ADMIN_DELETE_ENABLED"),"true",StringComparison.OrdinalIgnoreCase))
+        return Results.Json(new {status="disabled"},statusCode:503);
+    if(context.Items["RyzoUserId"] is not Guid actor || body.ValueKind!=JsonValueKind.Object ||
+       !body.TryGetProperty("target",out var targetField) || targetField.ValueKind!=JsonValueKind.String ||
+       !Guid.TryParse(targetField.GetString(),out var target) || target==Guid.Empty || actor==target ||
+       !body.TryGetProperty("confirmation",out var confirm) || confirm.ValueKind!=JsonValueKind.String || confirm.GetString()!="DELETE")
+        return Results.Json(new {status="invalid"},statusCode:400);
+    if(!deleteGate207.Wait(0)) return Results.Json(new {status="busy"},statusCode:429);
+    try
+    {
+        var permission=await DeleteGuard207(actor,target,"prepare",context.RequestAborted);
+        if(permission!="allowed") return Results.Json(new {status=permission??"guard_unavailable"},statusCode:permission==null?503:403);
+        // No automatic retry. A timeout may mean the Auth operation already committed.
+        using var req=new HttpRequestMessage(HttpMethod.Delete,supabaseUrl+"/auth/v1/admin/users/"+target.ToString("D"));
+        DeleteServiceHeaders207(req);
+        req.Content=JsonContent.Create(new {should_soft_delete=false});
+        using var response=await supabase.SendAsync(req,context.RequestAborted);
+        if(!response.IsSuccessStatusCode) return Results.Json(new {status="auth_delete_failed"},statusCode:409);
+        // Never claim success unless both Auth and profile absence are verified.
+        var verified=await DeleteGuard207(actor,target,"verify",context.RequestAborted);
+        return verified=="deleted"?Results.Ok(new {status="deleted"}):Results.Json(new {status="verify_required"},statusCode:409);
+    }
+    catch { return Results.Json(new {status="verify_required"},statusCode:503); }
+    finally { deleteGate207.Release(); }
+});
+
 app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, CancellationToken ct)=>{
  if(string.IsNullOrWhiteSpace(key)&&string.IsNullOrWhiteSpace(backupKey)) return Results.Problem("GROQ_API_KEY is not configured.",statusCode:503);
  // At most two waiting uploads, one active extraction/generation. Do not parse queued bodies.
