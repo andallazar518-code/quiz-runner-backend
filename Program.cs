@@ -27,7 +27,8 @@ var supabase = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false 
 
 app.Use(async (context, next) =>
 {
-    if (context.Request.Path == "/health")
+    if (context.Request.Path == "/health" ||
+        (HttpMethods.IsGet(context.Request.Method) && context.Request.Path == "/auth/confirmed"))
     {
         await next(context);
         return;
@@ -125,6 +126,45 @@ app.MapGet("/progress/{id}", (string id, HttpContext context) =>
     return progress.TryGetValue($"{owner}:{requestId:N}", out var state) ? Results.Ok(state) : Results.NotFound();
 });
 app.MapGet("/health",()=>Results.Ok(new {status="ok"}));
+app.MapGet("/auth/confirmed", (HttpContext context) =>
+{
+    context.Response.Headers["Cache-Control"] = "no-store";
+    context.Response.Headers["Referrer-Policy"] = "no-referrer";
+    context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+    context.Response.Headers["X-Frame-Options"] = "DENY";
+    context.Response.Headers["Content-Security-Policy"] = "default-src 'none'; script-src 'sha256-3BniwxuNgbgg8cOtKPAKtbgU9o9GaiVJ1412oVG2Nyg='; style-src 'sha256-QWcNvQDTLoc02h9l7k8NIFePAljsA3+4Yr8xVqBP6R0='; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+    return Results.Content("""
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>RYZO | Account confirmation</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:#080e1c;color:#eef5ff;font:16px/1.6 system-ui,sans-serif}main{width:100%;max-width:440px;text-align:center;background:#121f34;border:1px solid #29415f;border-radius:24px;padding:36px 24px;box-shadow:0 20px 70px #0005}.brand{font-size:34px;letter-spacing:.16em;font-weight:800;color:#67d5ff;margin:0 0 26px}.symbol{margin:auto;width:72px;height:72px;border-radius:50%;display:grid;place-items:center;background:#123a45;color:#77e5d6;font-size:34px;font-weight:700}.warn{background:#402b27;color:#ffc492}h1{font-size:26px;line-height:1.2;margin:22px 0 14px}p{color:#c3d0e3;margin:0 0 22px}footer{border-top:1px solid #29415f;padding-top:18px;color:#a6b9d2;font-size:12px;letter-spacing:.1em}</style></head>
+<body><main><div class="brand">RYZO</div><div class="symbol" id="symbol" aria-hidden="true">→</div><h1 id="heading">Return to RYZO</h1><p id="detail">If you have just confirmed your email, open RYZO and sign in to check your account. This page does not ask for your password.</p><footer>LEARN · PLAY · IMPROVE</footer></main><script>(function () {
+  "use strict";
+  const fragment = new URLSearchParams(window.location.hash.slice(1));
+  const query = new URLSearchParams(window.location.search);
+  const failed = [fragment, query].some(p => p.has("error") || p.has("error_code") || p.has("error_description"));
+  const type = fragment.get("type") || query.get("type") || "";
+  const returnedSession = fragment.has("access_token");
+  if (window.location.hash || window.location.search) {
+    try { window.history.replaceState(null, "", window.location.pathname); } catch (_) {}
+  }
+  const heading = document.getElementById("heading");
+  const detail = document.getElementById("detail");
+  const symbol = document.getElementById("symbol");
+  if (failed) {
+    symbol.textContent = "!";
+    symbol.className = "symbol warn";
+    heading.textContent = "Link expired or unavailable";
+    detail.textContent = "Try signing in to RYZO. If your email is not confirmed, request a new confirmation email.";
+  } else if (type === "recovery") {
+    heading.textContent = "Reset your password in RYZO";
+    detail.textContent = "Open RYZO, choose Forgot Password, and request a fresh recovery code. Enter the code and a new password in the app.";
+  } else if (type === "signup" && returnedSession) {
+    symbol.textContent = "✓";
+    heading.textContent = "Confirmation link processed";
+    detail.textContent = "Return to RYZO and sign in to finish checking your account. No password is needed on this page.";
+  }
+})();</script></body></html>
+""", "text/html; charset=utf-8");
+});
 // v2.0.7: explicit administrator-only hard deletion. Never trust an actor ID from the client.
 var deleteGate207 = new SemaphoreSlim(1,1);
 void DeleteServiceHeaders207(HttpRequestMessage message)
