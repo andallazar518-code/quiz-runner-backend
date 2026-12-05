@@ -15,6 +15,12 @@ var port = Environment.GetEnvironmentVariable("PORT") ?? "10000";
 builder.WebHost.UseUrls($"http://0.0.0.0:{port}");
 builder.WebHost.ConfigureKestrel(o=>o.Limits.MaxRequestBodySize=22*1024*1024);
 builder.Services.AddHttpClient("groq", c=>c.Timeout=TimeSpan.FromSeconds(75));
+builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(options =>
+{
+    options.ValueCountLimit = 32;
+    options.ValueLengthLimit = 800000;
+    options.MultipartBodyLengthLimit = 20 * 1024 * 1024;
+});
 var app=builder.Build();
 // Preview 8: verify Supabase user sessions before accessing cloud AI.
 var supabaseUrl = (Environment.GetEnvironmentVariable("SUPABASE_URL") ?? "").TrimEnd('/');
@@ -221,7 +227,10 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
  string id=""; bool registered=false;
  try {
   if(!request.HasFormContentType) return Results.BadRequest("Expected multipart form.");
-  var form=await request.ReadFormAsync(ct); var files=form.Files.GetFiles("file"); string pasted=form["text"].ToString();
+  IFormCollection form;
+  try { form = await request.ReadFormAsync(ct); }
+  catch (InvalidDataException) { return Results.BadRequest("The upload exceeded form limits or was invalid."); }
+  var files=form.Files.GetFiles("file"); string pasted=form["text"].ToString();
   if(files.Count>8 || files.Any(f=>f.Length<1||f.Length>20*1024*1024) || files.Sum(f=>f.Length)>20*1024*1024 || pasted.Length>200000 || (files.Count==0&&string.IsNullOrWhiteSpace(pasted))) return Results.BadRequest("Choose up to 8 documents, 20 MB each / 20 MB total, or paste text (200,000 characters max).");
   int count=10; if(!string.IsNullOrWhiteSpace(form["count"].ToString()) && (!int.TryParse(form["count"],out count)||count<1||count>30)) return Results.BadRequest("Cloud count must be 1–30.");
   var userId = (Guid)request.HttpContext.Items["RyzoUserId"]!;
@@ -318,17 +327,57 @@ static async Task<HttpResponseMessage> SendGroqAsync(HttpClient client, object p
  }
 }
 static string Normalize(string s)=>Regex.Replace(s.Trim(),@"\s+"," ");
+static string JoinDocumentText(IEnumerable<string> parts, string separator, CancellationToken cancellation)
+{
+    const int maxCharacters = 600000;
+    var text = new StringBuilder();
+    bool first = true;
+    foreach (var part in parts)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        int separatorLength = first ? 0 : separator.Length;
+        if (part.Length > maxCharacters - text.Length - separatorLength)
+            throw new InvalidDataException("Document text exceeds 600,000 characters.");
+        if (!first) text.Append(separator);
+        text.Append(part);
+        first = false;
+    }
+    return text.ToString();
+}
 static IEnumerable<(string label,string text)> Extract(byte[] bytes,string ext,CancellationToken ct){
  if(ext==".pdf") {using var pdf=PdfDocument.Open(bytes);if(pdf.NumberOfPages>300)throw new InvalidDataException("Maximum 300 PDF pages.");foreach(var page in pdf.GetPages()){ct.ThrowIfCancellationRequested();yield return ($"page {page.Number}",ContentOrderTextExtractor.GetText(page));}yield break;}
- if(ext==".txt"){using var reader=new StreamReader(new MemoryStream(bytes),Encoding.UTF8,true);yield return ("text",reader.ReadToEnd());yield break;}
+ if(ext==".txt"){using var reader=new StreamReader(new MemoryStream(bytes),Encoding.UTF8,true);var text = new char[600001]; int length = reader.ReadBlock(text, 0, text.Length); if (length == text.Length) throw new InvalidDataException("Document text exceeds 600,000 characters."); yield return ("text", new string(text, 0, length));yield break;}
  if(ext!=".docx"&&ext!=".pptx"&&ext!=".xlsx")throw new InvalidDataException("Supported formats: PDF, DOCX, PPTX, XLSX, TXT.");
  using var zip=new ZipArchive(new MemoryStream(bytes),ZipArchiveMode.Read);
  if(zip.Entries.Count>10000||zip.Entries.Sum(e=>e.Length)>100*1024*1024)throw new InvalidDataException("Office document is too large when unpacked.");
  XDocument Read(ZipArchiveEntry e){ct.ThrowIfCancellationRequested();if(e.Length>16*1024*1024)throw new InvalidDataException("Office XML part too large.");using var st=e.Open();using var xr=XmlReader.Create(st,new XmlReaderSettings{DtdProcessing=DtdProcessing.Prohibit,XmlResolver=null,MaxCharactersInDocument=16000000});return XDocument.Load(xr);}
- if(ext==".docx"){var e=zip.GetEntry("word/document.xml")??throw new InvalidDataException("Invalid Word document.");var d=Read(e);XNamespace w="http://schemas.openxmlformats.org/wordprocessingml/2006/main";int i=0,start=1;var buf=new StringBuilder();foreach(var p in d.Descendants(w+"p")){string t=string.Concat(p.Descendants(w+"t").Select(x=>x.Value));if(string.IsNullOrWhiteSpace(t))continue;i++;if(buf.Length>0&&buf.Length+t.Length>3500){yield return ($"paragraphs {start}–{i-1}",buf.ToString());buf.Clear();start=i;}buf.AppendLine(t);}if(buf.Length>0)yield return ($"paragraphs {start}–{i}",buf.ToString());yield break;}
- if(ext==".pptx"){XNamespace a="http://schemas.openxmlformats.org/drawingml/2006/main";foreach(var e in zip.Entries.Where(e=>Regex.IsMatch(e.FullName,@"^ppt/slides/slide[0-9]+\.xml$")).OrderBy(e=>int.Parse(Regex.Match(e.Name,@"[0-9]+").Value))){yield return ("slide part "+Regex.Match(e.Name,@"[0-9]+").Value,string.Join("\n",Read(e).Descendants(a+"p").Select(p=>string.Concat(p.Descendants(a+"t").Select(x=>x.Value)))));}yield break;}
+ if(ext==".docx"){var e=zip.GetEntry("word/document.xml")??throw new InvalidDataException("Invalid Word document.");var d=Read(e);XNamespace w="http://schemas.openxmlformats.org/wordprocessingml/2006/main";int i=0,start=1;var buf=new StringBuilder();foreach(var p in d.Descendants(w+"p")){string t=JoinDocumentText(p.Descendants(w+"t").Select(x=>x.Value), "", ct);if(string.IsNullOrWhiteSpace(t))continue;i++;if(buf.Length>0&&buf.Length+t.Length>3500){yield return ($"paragraphs {start}–{i-1}",buf.ToString());buf.Clear();start=i;}buf.AppendLine(t);}if(buf.Length>0)yield return ($"paragraphs {start}–{i}",buf.ToString());yield break;}
+ if(ext==".pptx"){XNamespace a="http://schemas.openxmlformats.org/drawingml/2006/main";foreach(var e in zip.Entries.Where(e=>Regex.IsMatch(e.FullName,@"^ppt/slides/slide[0-9]+\.xml$")).OrderBy(e=>int.Parse(Regex.Match(e.Name,@"[0-9]+").Value))){yield return ("slide part "+Regex.Match(e.Name,@"[0-9]+").Value,JoinDocumentText(Read(e).Descendants(a+"p").Select(p=>JoinDocumentText(p.Descendants(a+"t").Select(x=>x.Value), "", ct)), "\n", ct));}yield break;}
  XNamespace x="http://schemas.openxmlformats.org/spreadsheetml/2006/main";var shared=zip.GetEntry("xl/sharedStrings.xml");var strings=shared==null?Array.Empty<string>():Read(shared).Descendants(x+"si").Select(si=>string.Concat(si.Descendants(x+"t").Select(t=>t.Value))).ToArray();
- foreach(var e in zip.Entries.Where(e=>Regex.IsMatch(e.FullName,@"^xl/worksheets/sheet[0-9]+\.xml$")).OrderBy(e=>int.Parse(Regex.Match(e.Name,@"[0-9]+").Value))){var rows=new List<string>();foreach(var row in Read(e).Descendants(x+"row")){ct.ThrowIfCancellationRequested();var cells=new List<string>();foreach(var c in row.Elements(x+"c")){string v=c.Element(x+"v")?.Value??"";string type=(string?)c.Attribute("t")??"";if(type=="s"&&int.TryParse(v,out int idx)&&idx>=0&&idx<strings.Length)v=strings[idx];else if(type=="inlineStr")v=string.Concat(c.Descendants(x+"t").Select(t=>t.Value));if(v.Length>0)cells.Add(((string?)c.Attribute("r")??"")+": "+v);}if(cells.Count>0)rows.Add(string.Join(" | ",cells));}yield return ("worksheet part "+Regex.Match(e.Name,@"[0-9]+").Value,string.Join("\n",rows));}
+ foreach(var e in zip.Entries.Where(e=>Regex.IsMatch(e.FullName,@"^xl/worksheets/sheet[0-9]+\.xml$")).OrderBy(e=>int.Parse(Regex.Match(e.Name,@"[0-9]+").Value))){var rows = new List<string>();
+ int sheetLength = 0;
+ foreach (var row in Read(e).Descendants(x+"row"))
+ {
+     ct.ThrowIfCancellationRequested();
+     var cells = new List<string>();
+     foreach (var cell in row.Elements(x+"c"))
+     {
+         ct.ThrowIfCancellationRequested();
+         string value = cell.Element(x+"v")?.Value ?? "";
+         string type = (string?)cell.Attribute("t") ?? "";
+         if (type == "s" && int.TryParse(value, out int index) && index >= 0 && index < strings.Length)
+             value = strings[index];
+         else if (type == "inlineStr")
+             value = JoinDocumentText(cell.Descendants(x+"t").Select(t => t.Value), "", ct);
+         if (value.Length == 0) continue;
+         string address = (string?)cell.Attribute("r") ?? "";
+         sheetLength += address.Length + value.Length + 2 + (cells.Count > 0 ? 3 : rows.Count > 0 ? 1 : 0);
+         if (sheetLength > 600000) throw new InvalidDataException("Document text exceeds 600,000 characters.");
+         cells.Add(address + ": " + value);
+     }
+     if (cells.Count > 0) rows.Add(string.Join(" | ", cells));
+ }
+ yield return ("worksheet part "+Regex.Match(e.Name,@"[0-9]+").Value,string.Join("\n",rows));}
 }
 record Item(string question,string difficulty,string[] answers,int correct,string explanation,int sourcePage,string evidence,string? sourceLabel=null);
 record Quiz(Item[] questions);
