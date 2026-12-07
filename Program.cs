@@ -310,7 +310,11 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
    if(reserved>7000){warning="Source prompt exceeds safe AI budget.";break;}
    Report(questions.Count,"Generating questions");
    var payload=new {model="openai/gpt-oss-20b",temperature=0.3,max_completion_tokens=maxCompletion,response_format=new {type="json_object"},messages=new[]{new {role="system",content=systemPrompt},new {role="user",content=userPrompt}}};
-   try {using var response=await SendGroqAsync(client,payload,activeKey,backupKey,ct,(phase,wait)=>Report(questions.Count,phase,wait),()=>ReserveProviderAttemptAsync(userId,reserved,ct));
+   try {
+    using var response = await SendGroqAsync(client, payload, activeKey, backupKey, ct,
+        (phase, wait) => Report(questions.Count, phase, wait),
+        () => ReserveProviderAttemptAsync(userId, reserved, ct),
+        replacement => activeKey = replacement);
     if (!response.IsSuccessStatusCode)
     {
         Console.WriteLine($"Quiz provider returned HTTP {(int)response.StatusCode}.");
@@ -362,10 +366,11 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
  }finally{if(registered)progress.TryRemove(id,out _);gate.Release();}
 });
 app.Run();
-static async Task<HttpResponseMessage> SendGroqAsync(HttpClient client, object payload, string primary, string? backup, CancellationToken ct, Action<string,double> report, Func<Task<string>> reserve)
+static async Task<HttpResponseMessage> SendGroqAsync(HttpClient client, object payload, string active, string? backup,
+ CancellationToken ct, Action<string,double> report, Func<Task<string>> reserve, Action<string> useBackup)
 {
- string active=primary; bool switched=false;
- for(int attempt=0;;attempt++){
+ bool retriedTransientFailure = false;
+ while (true) {
   string decision=await reserve();
   if(decision=="minute"){
    report("Shared AI budget cooling down",61);await Task.Delay(TimeSpan.FromSeconds(61),ct);decision=await reserve();
@@ -375,14 +380,26 @@ static async Task<HttpResponseMessage> SendGroqAsync(HttpClient client, object p
   msg.Headers.Authorization=new AuthenticationHeaderValue("Bearer",active); msg.Content=JsonContent.Create(payload);
   var response=await client.SendAsync(msg,ct);
   int status=(int)response.StatusCode;
-  if(status==401 && !switched && !string.IsNullOrWhiteSpace(backup) && active!=backup){
-   response.Dispose(); active=backup; switched=true; Console.WriteLine("Primary credential rejected; trying configured backup."); continue;
+  if (status == 401 && !string.IsNullOrWhiteSpace(backup) && active != backup) {
+   response.Dispose();
+   active = backup;
+   useBackup(backup);
+   Console.WriteLine("Primary credential rejected; trying configured backup.");
+   continue;
   }
-  if(attempt<1 && (status==502 || status==503 || status==504)){
+  if (!retriedTransientFailure && status is 502 or 503 or 504) {
    var retry=response.Headers.RetryAfter;
-   double seconds=retry?.Delta?.TotalSeconds ?? (retry?.Date is DateTimeOffset date ? (date-DateTimeOffset.UtcNow).TotalSeconds : (status==429?30:3*(attempt+1)));
+   double seconds=retry?.Delta?.TotalSeconds ?? (retry?.Date is DateTimeOffset date ? (date-DateTimeOffset.UtcNow).TotalSeconds : 3);
    seconds=Math.Max(1,seconds);
-   if(seconds<=60){response.Dispose(); Console.WriteLine($"Groq HTTP {status}; retrying after {seconds:F0}s."); report("Groq cooldown",seconds); await Task.Delay(TimeSpan.FromSeconds(seconds),ct); report("Retrying Groq",0); continue;}
+   if (seconds <= 60) {
+    retriedTransientFailure = true;
+    response.Dispose();
+    Console.WriteLine($"Groq HTTP {status}; retrying after {seconds:F0}s.");
+    report("Groq cooldown", seconds);
+    await Task.Delay(TimeSpan.FromSeconds(seconds), ct);
+    report("Retrying Groq", 0);
+    continue;
+   }
   }
   return response;
  }
