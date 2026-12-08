@@ -388,6 +388,7 @@ if (string.Equals(Environment.GetEnvironmentVariable("RYZO_STAGING_AI_SMOKE"), "
             return;
         }
         using var smokeClient = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+        const string sample = "Water freezes at 0 degrees Celsius.";
         string[] models = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemma-4-31b-it"];
         foreach (string model in models)
         {
@@ -396,10 +397,13 @@ if (string.Equals(Environment.GetEnvironmentVariable("RYZO_STAGING_AI_SMOKE"), "
                 using var request = new HttpRequestMessage(HttpMethod.Post,
                     $"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent");
                 request.Headers.Add("x-goog-api-key", smokeKey);
+                var config = new Dictionary<string, object> { ["maxOutputTokens"] = 3200, ["temperature"] = 0.3 };
+                if (!model.StartsWith("gemma-", StringComparison.Ordinal)) config["responseMimeType"] = "application/json";
                 request.Content = JsonContent.Create(new
                 {
-                    contents = new[] { new { parts = new[] { new { text = "Water freezes at 0 degrees Celsius. Return a single multiple-choice question based only on that fact. Give three answers and indicate which is correct." } } } },
-                    generationConfig = new { maxOutputTokens = 600 }
+                    contents = new[] { new { role = "user", parts = new[] { new { text =
+                        "Return JSON only, with a questions array containing one Easy multiple-choice question based only on the source. Use fields question, difficulty, answers (three distinct strings), correct (zero-based answer index), explanation, sourcePage (1), evidence (an exact source quote of at least 12 characters). [PAGE 1] " + sample } } } },
+                    generationConfig = config
                 });
                 using var response = await smokeClient.SendAsync(request, app.Lifetime.ApplicationStopping);
                 if (!response.IsSuccessStatusCode)
@@ -426,14 +430,19 @@ if (string.Equals(Environment.GetEnvironmentVariable("RYZO_STAGING_AI_SMOKE"), "
                     continue;
                 }
                 using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync(app.Lifetime.ApplicationStopping));
-                bool hasText = body.RootElement.TryGetProperty("candidates", out var candidates) &&
-                    candidates.GetArrayLength() > 0 && candidates[0].TryGetProperty("content", out var content) &&
-                    content.TryGetProperty("parts", out var parts) && parts.EnumerateArray().Any(part =>
-                        (!part.TryGetProperty("thought", out var thought) || thought.ValueKind != JsonValueKind.True) &&
-                        part.TryGetProperty("text", out var value) && !string.IsNullOrWhiteSpace(value.GetString()));
-                Console.WriteLine($"RYZO staging AI smoke {model}: {(hasText ? "received quiz text" : "no quiz text returned")}.");
+                string output = string.Concat(body.RootElement.GetProperty("candidates")[0].GetProperty("content")
+                    .GetProperty("parts").EnumerateArray()
+                    .Where(part => !part.TryGetProperty("thought", out var thought) || thought.ValueKind != JsonValueKind.True)
+                    .Select(part => part.TryGetProperty("text", out var value) ? value.GetString() : "")).Trim();
+                if (output.StartsWith("```") && output.EndsWith("```") && output.IndexOf('\n') is int fence && fence >= 0 && fence < output.Length - 3)
+                    output = output[(fence + 1)..^3].Trim();
+                var parsed = JsonSerializer.Deserialize<Quiz>(output, json);
+                bool accepted = ReadValidQuestions(parsed, json, "Easy", new[] { (1, sample, "Sample") })
+                    .Any(item => item.answers[item.correct].Contains('0') &&
+                        !Regex.IsMatch(item.answers[item.correct], @"[1-9]"));
+                Console.WriteLine($"RYZO staging AI smoke {model}: {(accepted ? "validated quiz and correct answer" : "quiz validation failed")}.");
             }
-            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException)
+            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException or KeyNotFoundException or IndexOutOfRangeException)
             {
                 Console.WriteLine($"RYZO staging AI smoke {model}: {ex.GetType().Name}.");
             }
