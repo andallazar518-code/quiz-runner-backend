@@ -313,6 +313,7 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
    }
    if(reserved>7000){warning="Source prompt exceeds safe AI budget.";break;}
    Report(questions.Count,"Generating questions");
+   int countBeforeBatch = questions.Count;
    var payload=new {model="openai/gpt-oss-20b",temperature=0.3,max_completion_tokens=maxCompletion,response_format=new {type="json_object"},messages=new[]{new {role="system",content=systemPrompt},new {role="user",content=userPrompt}}};
    try {
     using var response = await SendQuizAsync(client, payload, key, googleKey, legacyGroqKey, systemPrompt, userPrompt, maxCompletion, ct,
@@ -346,6 +347,13 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
     }
     Report(questions.Count,"Validating questions");
     Console.WriteLine($"Quiz progress: {questions.Count}/{count} validated questions.");
+    if (questions.Count == countBeforeBatch &&
+        !string.IsNullOrWhiteSpace(googleKey) && providerIndex < GoogleQuizModels().Length)
+    {
+        providerIndex++;
+        batch--;
+        Report(questions.Count, "Trying backup quiz model");
+    }
    }catch(AiBudgetException ex){failureStatus=ex.Status;warning=ex.Message;break;}
    catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
    catch (OperationCanceledException)
@@ -359,6 +367,13 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
        Console.WriteLine($"Quiz provider response failed ({ex.GetType().Name}).");
        failureStatus = 503;
        warning = "The quiz generator could not complete a batch. Try again later.";
+       if (ex is JsonException or KeyNotFoundException or InvalidOperationException or IndexOutOfRangeException &&
+           !string.IsNullOrWhiteSpace(googleKey) && providerIndex < GoogleQuizModels().Length)
+       {
+           providerIndex++;
+           batch--;
+           Report(questions.Count, "Trying backup quiz model");
+       }
    }
   }
   if(questions.Count==0)return Results.Problem(string.IsNullOrEmpty(warning)?"No supported questions could be generated.":warning,statusCode:failureStatus);
@@ -452,11 +467,12 @@ if (string.Equals(Environment.GetEnvironmentVariable("RYZO_STAGING_AI_SMOKE"), "
 app.Run();
 static string DiagnosticCode(string? value) =>
     value is { Length: > 0 and <= 64 } && Regex.IsMatch(value, @"\A[A-Z][A-Z0-9_]*\z") ? value : "UNKNOWN";
+static string[] GoogleQuizModels() => ["gemma-4-31b-it", "gemini-3.5-flash-lite", "gemini-3.8-flash"];
 static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object payload, string? groqKey, string? googleKey, string? legacyGroqKey,
  string systemPrompt, string userPrompt, int maxCompletion, CancellationToken ct,
  Action<string,double> report, Func<Task<string>> reserve, Func<int> currentProvider, Action<int> selectProvider)
 {
- string[] googleModels = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemma-4-31b-it"];
+ string[] googleModels = GoogleQuizModels();
  while (true) {
   string decision=await reserve();
   if(decision=="minute"){
@@ -477,7 +493,7 @@ static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object p
   else
   {
       msg.Headers.Add("x-goog-api-key", googleKey);
-      bool gemma = index == googleModels.Length;
+      bool gemma = googleModels[index - 1].StartsWith("gemma-", StringComparison.Ordinal);
       var config = new Dictionary<string, object> { ["temperature"] = 0.3, ["maxOutputTokens"] = maxCompletion };
       if (!gemma) config["responseMimeType"] = "application/json";
       msg.Content = JsonContent.Create(new
