@@ -284,7 +284,7 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
   if (allowed is null) return Results.Problem("AI usage service unavailable.", statusCode:503);
   if (allowed == false) return Results.Problem("Daily AI generation limit reached.", statusCode:429);
   var questions=new List<Item>();var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);var client=factory.CreateClient("groq");string warning="";
-  int providerIndex = string.IsNullOrWhiteSpace(googleKey) ? 0 : 1;
+  int providerIndex = string.IsNullOrWhiteSpace(key) ? 1 : 0;
   int batches=(count+batchSize-1)/batchSize; int maxAttempts=batches+1; int failureStatus=422;
   var plannedExcerpts = SpreadAcross(chunks, batches * 2);
   var plannedPages = plannedExcerpts.Select(excerpt => excerpt.page).ToHashSet();
@@ -391,82 +391,7 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
   return Results.Ok(new {questions,warning});
  }finally{if(registered)progress.TryRemove(id,out _);gate.Release();}
 });
-if (string.Equals(Environment.GetEnvironmentVariable("RYZO_STAGING_AI_SMOKE"), "true", StringComparison.OrdinalIgnoreCase)
-    && Environment.GetEnvironmentVariable("RENDER_SERVICE_NAME") is "ryzo-ai-fallback-staging" or "ryzo-ai-fallback-oregon")
-{
-    app.Lifetime.ApplicationStarted.Register(() => _ = Task.Run(async () =>
-    {
-        var smokeKey = Environment.GetEnvironmentVariable("GOOGLE_AI_API_KEY");
-        if (string.IsNullOrWhiteSpace(smokeKey))
-        {
-            Console.WriteLine("RYZO staging AI smoke test skipped: Google key missing.");
-            return;
-        }
-        using var smokeClient = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
-        const string sample = "Water freezes at 0 degrees Celsius.";
-        string[] models = GoogleQuizModels();
-        foreach (string model in models)
-        {
-            try
-            {
-                using var request = new HttpRequestMessage(HttpMethod.Post,
-                    $"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent");
-                request.Headers.Add("x-goog-api-key", smokeKey);
-                var config = new Dictionary<string, object> { ["maxOutputTokens"] = 3200, ["temperature"] = 0.3 };
-                if (!model.StartsWith("gemma-", StringComparison.Ordinal)) config["responseMimeType"] = "application/json";
-                request.Content = JsonContent.Create(new
-                {
-                    contents = new[] { new { role = "user", parts = new[] { new { text =
-                        "Return JSON only, with a questions array containing one Easy multiple-choice question based only on the source. Use fields question, difficulty, answers (three distinct strings), correct (zero-based answer index), explanation, sourcePage (1), evidence (an exact source quote of at least 12 characters). [PAGE 1] " + sample } } } },
-                    generationConfig = config
-                });
-                using var response = await smokeClient.SendAsync(request, app.Lifetime.ApplicationStopping);
-                if (!response.IsSuccessStatusCode)
-                {
-                    using var errorBody = JsonDocument.Parse(await response.Content.ReadAsStringAsync(app.Lifetime.ApplicationStopping));
-                    var details = errorBody.RootElement.GetProperty("error");
-                    var status = details.TryGetProperty("status", out var state) ? DiagnosticCode(state.GetString()) : "UNKNOWN";
-                    string reason = "UNKNOWN";
-                    if (details.TryGetProperty("details", out var items) && items.ValueKind == JsonValueKind.Array)
-                        foreach (var item in items.EnumerateArray())
-                            if (item.TryGetProperty("reason", out var code)) { reason = DiagnosticCode(code.GetString()); break; }
-                    if (reason == "UNKNOWN" && details.TryGetProperty("message", out var explanation))
-                    {
-                        string message = explanation.GetString() ?? "";
-                        if (message.Contains("location", StringComparison.OrdinalIgnoreCase) ||
-                            message.Contains("country", StringComparison.OrdinalIgnoreCase)) reason = "LOCATION_RESTRICTED";
-                        else if (message.Contains("billing", StringComparison.OrdinalIgnoreCase) ||
-                                 message.Contains("free tier", StringComparison.OrdinalIgnoreCase)) reason = "BILLING_OR_FREE_TIER";
-                        else if (message.Contains("API key", StringComparison.OrdinalIgnoreCase)) reason = "API_KEY_REJECTED";
-                        else if (message.Contains("terms", StringComparison.OrdinalIgnoreCase)) reason = "TERMS_REQUIRED";
-                        else if (message.Contains("model", StringComparison.OrdinalIgnoreCase)) reason = "MODEL_REQUEST";
-                    }
-                    Console.WriteLine($"RYZO staging AI smoke {model}: HTTP {(int)response.StatusCode} {status} {reason}.");
-                    continue;
-                }
-                using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync(app.Lifetime.ApplicationStopping));
-                string output = string.Concat(body.RootElement.GetProperty("candidates")[0].GetProperty("content")
-                    .GetProperty("parts").EnumerateArray()
-                    .Where(part => !part.TryGetProperty("thought", out var thought) || thought.ValueKind != JsonValueKind.True)
-                    .Select(part => part.TryGetProperty("text", out var value) ? value.GetString() : "")).Trim();
-                if (output.StartsWith("```") && output.EndsWith("```") && output.IndexOf('\n') is int fence && fence >= 0 && fence < output.Length - 3)
-                    output = output[(fence + 1)..^3].Trim();
-                var parsed = JsonSerializer.Deserialize<Quiz>(output, json);
-                bool accepted = ReadValidQuestions(parsed, json, "Easy", new[] { (1, sample, "Sample") })
-                    .Any(item => item.answers[item.correct].Contains('0') &&
-                        !Regex.IsMatch(item.answers[item.correct], @"[1-9]"));
-                Console.WriteLine($"RYZO staging AI smoke {model}: {(accepted ? "validated quiz and correct answer" : "quiz validation failed")}.");
-            }
-            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException or KeyNotFoundException or IndexOutOfRangeException)
-            {
-                Console.WriteLine($"RYZO staging AI smoke {model}: {ex.GetType().Name}.");
-            }
-        }
-    }));
-}
 app.Run();
-static string DiagnosticCode(string? value) =>
-    value is { Length: > 0 and <= 64 } && Regex.IsMatch(value, @"\A[A-Z][A-Z0-9_]*\z") ? value : "UNKNOWN";
 static string[] GoogleQuizModels() => ["gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemma-4-31b-it"];
 static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object payload, string? groqKey, string? googleKey, string? legacyGroqKey,
  string systemPrompt, string userPrompt, int maxCompletion, CancellationToken ct,
