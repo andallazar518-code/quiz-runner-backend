@@ -411,6 +411,17 @@ if (string.Equals(Environment.GetEnvironmentVariable("RYZO_STAGING_AI_SMOKE"), "
                     if (details.TryGetProperty("details", out var items) && items.ValueKind == JsonValueKind.Array)
                         foreach (var item in items.EnumerateArray())
                             if (item.TryGetProperty("reason", out var code)) { reason = DiagnosticCode(code.GetString()); break; }
+                    if (reason == "UNKNOWN" && details.TryGetProperty("message", out var explanation))
+                    {
+                        string message = explanation.GetString() ?? "";
+                        if (message.Contains("location", StringComparison.OrdinalIgnoreCase) ||
+                            message.Contains("country", StringComparison.OrdinalIgnoreCase)) reason = "LOCATION_RESTRICTED";
+                        else if (message.Contains("billing", StringComparison.OrdinalIgnoreCase) ||
+                                 message.Contains("free tier", StringComparison.OrdinalIgnoreCase)) reason = "BILLING_OR_FREE_TIER";
+                        else if (message.Contains("API key", StringComparison.OrdinalIgnoreCase)) reason = "API_KEY_REJECTED";
+                        else if (message.Contains("terms", StringComparison.OrdinalIgnoreCase)) reason = "TERMS_REQUIRED";
+                        else if (message.Contains("model", StringComparison.OrdinalIgnoreCase)) reason = "MODEL_REQUEST";
+                    }
                     Console.WriteLine($"RYZO staging AI smoke {model}: HTTP {(int)response.StatusCode} {status} {reason}.");
                     continue;
                 }
