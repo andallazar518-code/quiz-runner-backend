@@ -121,7 +121,6 @@ var json=new JsonSerializerOptions(JsonSerializerDefaults.Web);
 // Bounded in-memory cache, accessed only while gate is held.
 var cache=new Dictionary<string,(Item[] Items,DateTimeOffset Expires)>();
 const int batchSize=10;
-const int maxCompletion=3200;
 var progress=new System.Collections.Concurrent.ConcurrentDictionary<string,ProgressState>();
 app.MapGet("/progress/{id}", (string id, HttpContext context) =>
 {
@@ -305,6 +304,8 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
   var plannedPages = plannedExcerpts.Select(excerpt => excerpt.page).ToHashSet();
   for(int batch=0;batch<maxAttempts&&questions.Count<count;batch++){
    int n=Math.Min(batchSize,count-questions.Count);
+   int maxCompletion = n <= 3 ? 1400 : 3200;
+   int reservationLimit = n <= 3 ? 3000 : 7000;
    var selected = plannedExcerpts.Skip(batch * 2).Take(2).ToArray();
    if (selected.Length == 0)
    {
@@ -323,10 +324,10 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
     userPrompt=prefix+string.Join("\n",chosen.Select(x=>$"[PAGE {x.page}]\n{x.text}"));
     // UTF-8 byte estimate plus completion ceiling and overhead; conservative proxy, not provider tokenizer.
     reserved=Encoding.UTF8.GetByteCount(systemPrompt)+Encoding.UTF8.GetByteCount(userPrompt)+maxCompletion+256;
-    if(reserved<=7000||excerptLimit<=128)break;
+    if(reserved<=reservationLimit||excerptLimit<=128)break;
     excerptLimit=Math.Max(128,excerptLimit*3/4);
    }
-   if(reserved>7000){warning="Source prompt exceeds safe AI budget.";break;}
+   if(reserved>reservationLimit){warning="Source prompt exceeds safe AI budget.";break;}
    Report(questions.Count,"Generating questions");
    int countBeforeBatch = questions.Count;
    var payload=new {model="openai/gpt-oss-20b",temperature=0.3,max_completion_tokens=maxCompletion,response_format=new {type="json_object"},messages=new[]{new {role="system",content=systemPrompt},new {role="user",content=userPrompt}}};
@@ -418,7 +419,15 @@ static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object p
   if(decision=="minute"){
    report("Shared AI budget cooling down",61);await Task.Delay(TimeSpan.FromSeconds(61),ct);decision=await reserve();
   }
-  if(decision!="ok")throw new AiBudgetException(decision=="unavailable"?503:429, decision=="unavailable"?"Shared AI budget unavailable. Try later.":"Shared AI fair-use budget reached. Reuse a saved quiz or try later.");
+  if (decision != "ok")
+      throw decision switch
+      {
+          "minute" => new AiBudgetException(429, "AI minute budget is busy. Wait a minute before retrying."),
+          "user" => new AiBudgetException(429, "Your rolling 24-hour AI token allowance is too low for this batch. Try a smaller quiz or use a saved reviewer."),
+          "day" => new AiBudgetException(429, "RYZO's shared rolling 24-hour AI allowance is full. Use a saved reviewer while earlier usage expires."),
+          "too_large" => new AiBudgetException(422, "This quiz batch exceeds the AI budget. Request fewer questions."),
+          _ => new AiBudgetException(503, "AI quota service is unavailable. Try later.")
+      };
   int index = currentProvider();
   bool groq = index <= 0;
   bool hasNext = !string.IsNullOrWhiteSpace(googleKey) && index < googleModels.Length;
