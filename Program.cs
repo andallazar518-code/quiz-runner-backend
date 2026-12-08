@@ -376,6 +376,52 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
   return Results.Ok(new {questions,warning});
  }finally{if(registered)progress.TryRemove(id,out _);gate.Release();}
 });
+if (string.Equals(Environment.GetEnvironmentVariable("RYZO_STAGING_AI_SMOKE"), "true", StringComparison.OrdinalIgnoreCase)
+    && string.Equals(Environment.GetEnvironmentVariable("RENDER_SERVICE_NAME"), "ryzo-ai-fallback-staging", StringComparison.Ordinal))
+{
+    app.Lifetime.ApplicationStarted.Register(() => _ = Task.Run(async () =>
+    {
+        var smokeKey = Environment.GetEnvironmentVariable("GOOGLE_AI_API_KEY");
+        if (string.IsNullOrWhiteSpace(smokeKey))
+        {
+            Console.WriteLine("RYZO staging AI smoke test skipped: Google key missing.");
+            return;
+        }
+        using var smokeClient = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+        string[] models = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemma-4-31b-it"];
+        foreach (string model in models)
+        {
+            try
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Post,
+                    $"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent");
+                request.Headers.Add("x-goog-api-key", smokeKey);
+                request.Content = JsonContent.Create(new
+                {
+                    contents = new[] { new { parts = new[] { new { text = "Water freezes at 0 degrees Celsius. Return a single multiple-choice question based only on that fact. Give three answers and indicate which is correct." } } } },
+                    generationConfig = new { maxOutputTokens = 600 }
+                });
+                using var response = await smokeClient.SendAsync(request, app.Lifetime.ApplicationStopping);
+                if (!response.IsSuccessStatusCode)
+                {
+                    Console.WriteLine($"RYZO staging AI smoke {model}: HTTP {(int)response.StatusCode}.");
+                    continue;
+                }
+                using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync(app.Lifetime.ApplicationStopping));
+                bool hasText = body.RootElement.TryGetProperty("candidates", out var candidates) &&
+                    candidates.GetArrayLength() > 0 && candidates[0].TryGetProperty("content", out var content) &&
+                    content.TryGetProperty("parts", out var parts) && parts.EnumerateArray().Any(part =>
+                        (!part.TryGetProperty("thought", out var thought) || thought.ValueKind != JsonValueKind.True) &&
+                        part.TryGetProperty("text", out var value) && !string.IsNullOrWhiteSpace(value.GetString()));
+                Console.WriteLine($"RYZO staging AI smoke {model}: {(hasText ? "received quiz text" : "no quiz text returned")}.");
+            }
+            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException)
+            {
+                Console.WriteLine($"RYZO staging AI smoke {model}: {ex.GetType().Name}.");
+            }
+        }
+    }));
+}
 app.Run();
 static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object payload, string? groqKey, string? googleKey, string? legacyGroqKey,
  string systemPrompt, string userPrompt, int maxCompletion, CancellationToken ct,
