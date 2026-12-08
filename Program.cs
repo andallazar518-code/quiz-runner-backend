@@ -377,7 +377,7 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
  }finally{if(registered)progress.TryRemove(id,out _);gate.Release();}
 });
 if (string.Equals(Environment.GetEnvironmentVariable("RYZO_STAGING_AI_SMOKE"), "true", StringComparison.OrdinalIgnoreCase)
-    && string.Equals(Environment.GetEnvironmentVariable("RENDER_SERVICE_NAME"), "ryzo-ai-fallback-staging", StringComparison.Ordinal))
+    && Environment.GetEnvironmentVariable("RENDER_SERVICE_NAME") is "ryzo-ai-fallback-staging" or "ryzo-ai-fallback-oregon")
 {
     app.Lifetime.ApplicationStarted.Register(() => _ = Task.Run(async () =>
     {
