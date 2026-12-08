@@ -404,7 +404,14 @@ if (string.Equals(Environment.GetEnvironmentVariable("RYZO_STAGING_AI_SMOKE"), "
                 using var response = await smokeClient.SendAsync(request, app.Lifetime.ApplicationStopping);
                 if (!response.IsSuccessStatusCode)
                 {
-                    Console.WriteLine($"RYZO staging AI smoke {model}: HTTP {(int)response.StatusCode}.");
+                    using var errorBody = JsonDocument.Parse(await response.Content.ReadAsStringAsync(app.Lifetime.ApplicationStopping));
+                    var details = errorBody.RootElement.GetProperty("error");
+                    var status = details.TryGetProperty("status", out var state) ? DiagnosticCode(state.GetString()) : "UNKNOWN";
+                    string reason = "UNKNOWN";
+                    if (details.TryGetProperty("details", out var items) && items.ValueKind == JsonValueKind.Array)
+                        foreach (var item in items.EnumerateArray())
+                            if (item.TryGetProperty("reason", out var code)) { reason = DiagnosticCode(code.GetString()); break; }
+                    Console.WriteLine($"RYZO staging AI smoke {model}: HTTP {(int)response.StatusCode} {status} {reason}.");
                     continue;
                 }
                 using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync(app.Lifetime.ApplicationStopping));
@@ -423,6 +430,8 @@ if (string.Equals(Environment.GetEnvironmentVariable("RYZO_STAGING_AI_SMOKE"), "
     }));
 }
 app.Run();
+static string DiagnosticCode(string? value) =>
+    value is { Length: > 0 and <= 64 } && Regex.IsMatch(value, @"\A[A-Z][A-Z0-9_]*\z") ? value : "UNKNOWN";
 static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object payload, string? groqKey, string? googleKey, string? legacyGroqKey,
  string systemPrompt, string userPrompt, int maxCompletion, CancellationToken ct,
  Action<string,double> report, Func<Task<string>> reserve, Func<int> currentProvider, Action<int> selectProvider)
