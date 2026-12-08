@@ -112,6 +112,9 @@ async Task<string> ReserveProviderAttemptAsync(Guid userId, int tokens, Cancella
 
 var key=Environment.GetEnvironmentVariable("GROQ_API_KEY");
  var googleKey=Environment.GetEnvironmentVariable("GOOGLE_AI_API_KEY");
+ var legacyGroqKey = string.IsNullOrWhiteSpace(googleKey)
+     ? Environment.GetEnvironmentVariable("GROQ_API_KEY_2") : null;
+ if (string.IsNullOrWhiteSpace(key)) key = legacyGroqKey;
 var gate=new SemaphoreSlim(1,1);
 int waiting=0;
 var json=new JsonSerializerOptions(JsonSerializerDefaults.Web);
@@ -312,7 +315,7 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
    Report(questions.Count,"Generating questions");
    var payload=new {model="openai/gpt-oss-20b",temperature=0.3,max_completion_tokens=maxCompletion,response_format=new {type="json_object"},messages=new[]{new {role="system",content=systemPrompt},new {role="user",content=userPrompt}}};
    try {
-    using var response = await SendQuizAsync(client, payload, key, googleKey, systemPrompt, userPrompt, maxCompletion, ct,
+    using var response = await SendQuizAsync(client, payload, key, googleKey, legacyGroqKey, systemPrompt, userPrompt, maxCompletion, ct,
         (phase, wait) => Report(questions.Count, phase, wait), () => ReserveProviderAttemptAsync(userId, reserved, ct),
         () => providerIndex, index => providerIndex = index);
     if (!response.IsSuccessStatusCode)
@@ -326,7 +329,7 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
     }
     using var doc=JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
     if(doc.RootElement.TryGetProperty("usage",out var usage)&&usage.TryGetProperty("total_tokens",out var actual)&&actual.TryGetInt32(out var used))Console.WriteLine($"AI attempt reserved={reserved}; provider total_tokens={used}");
-    string? content = providerIndex == 0
+    string? content = providerIndex <= 0
         ? doc.RootElement.GetProperty("choices")[0].GetProperty("message").GetProperty("content").GetString()
         : string.Concat(doc.RootElement.GetProperty("candidates")[0].GetProperty("content").GetProperty("parts")
             .EnumerateArray().Where(part => !part.TryGetProperty("thought", out var thought) || thought.ValueKind != JsonValueKind.True)
@@ -374,7 +377,7 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
  }finally{if(registered)progress.TryRemove(id,out _);gate.Release();}
 });
 app.Run();
-static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object payload, string? groqKey, string? googleKey,
+static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object payload, string? groqKey, string? googleKey, string? legacyGroqKey,
  string systemPrompt, string userPrompt, int maxCompletion, CancellationToken ct,
  Action<string,double> report, Func<Task<string>> reserve, Func<int> currentProvider, Action<int> selectProvider)
 {
@@ -386,13 +389,14 @@ static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object p
   }
   if(decision!="ok")throw new AiBudgetException(decision=="unavailable"?503:429, decision=="unavailable"?"Shared AI budget unavailable. Try later.":"Shared AI fair-use budget reached. Reuse a saved quiz or try later.");
   int index = currentProvider();
-  bool groq = index == 0;
+  bool groq = index <= 0;
+  bool hasNext = !string.IsNullOrWhiteSpace(googleKey) && index < googleModels.Length;
   using var msg = new HttpRequestMessage(HttpMethod.Post, groq
       ? "https://api.groq.com/openai/v1/chat/completions"
       : $"https://generativelanguage.googleapis.com/v1beta/models/{googleModels[index - 1]}:generateContent");
   if (groq)
   {
-      msg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", groqKey);
+      msg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", index == -1 ? legacyGroqKey : groqKey);
       msg.Content = JsonContent.Create(payload);
   }
   else
@@ -407,9 +411,25 @@ static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object p
           generationConfig = config
       });
   }
-  var response=await client.SendAsync(msg,ct);
+  HttpResponseMessage response;
+  using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
+  if (hasNext) attempt.CancelAfter(TimeSpan.FromSeconds(25));
+  try { response = await client.SendAsync(msg, attempt.Token); }
+  catch (Exception ex) when (hasNext && !ct.IsCancellationRequested &&
+      ex is HttpRequestException or OperationCanceledException)
+  {
+      selectProvider(index + 1);
+      report("Trying backup quiz model", 0);
+      continue;
+  }
   int status=(int)response.StatusCode;
-  if (!string.IsNullOrWhiteSpace(googleKey) && index < googleModels.Length &&
+  if (index == 0 && status == 401 && !string.IsNullOrWhiteSpace(legacyGroqKey) && legacyGroqKey != groqKey)
+  {
+      response.Dispose();
+      selectProvider(-1);
+      continue;
+  }
+  if (hasNext &&
       (status is 404 or 429 or 500 or 502 or 503 or 504 || (groq && status is 401 or 403))) {
    response.Dispose();
    selectProvider(index + 1);
