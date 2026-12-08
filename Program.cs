@@ -284,7 +284,7 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
   if (allowed is null) return Results.Problem("AI usage service unavailable.", statusCode:503);
   if (allowed == false) return Results.Problem("Daily AI generation limit reached.", statusCode:429);
   var questions=new List<Item>();var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);var client=factory.CreateClient("groq");string warning="";
-  int providerIndex = string.IsNullOrWhiteSpace(key) ? 1 : 0;
+  int providerIndex = string.IsNullOrWhiteSpace(googleKey) ? 0 : 1;
   int batches=(count+batchSize-1)/batchSize; int maxAttempts=batches+1; int failureStatus=422;
   var plannedExcerpts = SpreadAcross(chunks, batches * 2);
   var plannedPages = plannedExcerpts.Select(excerpt => excerpt.page).ToHashSet();
@@ -404,7 +404,7 @@ if (string.Equals(Environment.GetEnvironmentVariable("RYZO_STAGING_AI_SMOKE"), "
         }
         using var smokeClient = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
         const string sample = "Water freezes at 0 degrees Celsius.";
-        string[] models = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemma-4-31b-it"];
+        string[] models = GoogleQuizModels();
         foreach (string model in models)
         {
             try
@@ -467,7 +467,7 @@ if (string.Equals(Environment.GetEnvironmentVariable("RYZO_STAGING_AI_SMOKE"), "
 app.Run();
 static string DiagnosticCode(string? value) =>
     value is { Length: > 0 and <= 64 } && Regex.IsMatch(value, @"\A[A-Z][A-Z0-9_]*\z") ? value : "UNKNOWN";
-static string[] GoogleQuizModels() => ["gemma-4-31b-it", "gemini-3.5-flash-lite", "gemini-3.8-flash"];
+static string[] GoogleQuizModels() => ["gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemma-4-31b-it"];
 static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object payload, string? groqKey, string? googleKey, string? legacyGroqKey,
  string systemPrompt, string userPrompt, int maxCompletion, CancellationToken ct,
  Action<string,double> report, Func<Task<string>> reserve, Func<int> currentProvider, Action<int> selectProvider)
