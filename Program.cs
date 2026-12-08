@@ -262,6 +262,7 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
   if(!new[]{"Mixed","Easy","Medium","Hard"}.Contains(difficulty)||!new[]{"English","Filipino","Document language"}.Contains(language)) return Results.BadRequest("Invalid options.");
   var chunks=new List<(int page,string text,string label)>();
   string cacheKey=""; int chars=0;
+  Item[] previouslyApproved = [];
   void Add(string label, string text)
   {
       text = text.Trim();
@@ -277,16 +278,30 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
    if(!string.IsNullOrWhiteSpace(pasted)){hash.AppendData(Encoding.UTF8.GetBytes("PASTED:"+pasted));Add("Pasted reviewer text",pasted);}
    cacheKey=$"{userId}:"+Convert.ToHexString(hash.GetHashAndReset())+":"+count+":"+difficulty+":"+language;
    foreach(var expired in cache.Where(x=>x.Value.Expires<=DateTimeOffset.UtcNow).Select(x=>x.Key).ToArray())cache.Remove(expired);
-   if(cache.TryGetValue(cacheKey,out var saved)){Console.WriteLine("Quiz cache hit.");return Results.Ok(new {questions=saved.Items,warning="Loaded from server cache; no new AI generation."});}
+   if (cache.TryGetValue(cacheKey, out var saved))
+   {
+       if (saved.Items.Length >= count)
+           return Results.Ok(new { questions = saved.Items, warning = "Loaded from server cache; no new AI generation." });
+       previouslyApproved = saved.Items;
+   }
   }catch(OperationCanceledException){throw;}catch(InvalidDataException e){return Results.BadRequest(e.Message);}catch{return Results.BadRequest("Unable to read document. Check that it is supported, readable and not encrypted.");}
   if(chunks.Count==0)return Results.BadRequest("No readable text. Scanned documents require OCR first.");
-  var allowed = await ReserveAiUsageAsync(userId, count, ct);
-  if (allowed is null) return Results.Problem("AI usage service unavailable.", statusCode:503);
-  if (allowed == false) return Results.Problem("Daily AI generation limit reached.", statusCode:429);
-  var questions=new List<Item>();var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);var client=factory.CreateClient("groq");string warning="";
+  if (previouslyApproved.Length == 0)
+  {
+      var allowed = await ReserveAiUsageAsync(userId, count, ct);
+      if (allowed is null) return Results.Problem("AI usage service unavailable.", statusCode:503);
+      if (allowed == false) return Results.Problem("Daily AI generation limit reached.", statusCode:429);
+  }
+  var questions = new List<Item>(previouslyApproved);
+  var seen = new HashSet<string>(questions.Select(q => Normalize(q.question)), StringComparer.OrdinalIgnoreCase);
+  var client=factory.CreateClient("groq");string warning="";
   int providerIndex = string.IsNullOrWhiteSpace(key) ? 1 : 0;
-  int batches=(count+batchSize-1)/batchSize; int maxAttempts=batches+1; int failureStatus=422;
-  var plannedExcerpts = SpreadAcross(chunks, batches * 2);
+  int batches=(count-questions.Count+batchSize-1)/batchSize; int maxAttempts=batches+1; int failureStatus=422;
+  var usedPages = questions.Select(q => q.sourcePage).ToHashSet();
+  var freshExcerpts = chunks.Where(excerpt => !usedPages.Contains(excerpt.page)).ToArray();
+  var plannedExcerpts = freshExcerpts.Length >= batches * 2
+      ? SpreadAcross(freshExcerpts, batches * 2)
+      : SpreadAcross(chunks, batches * 2);
   var plannedPages = plannedExcerpts.Select(excerpt => excerpt.page).ToHashSet();
   for(int batch=0;batch<maxAttempts&&questions.Count<count;batch++){
    int n=Math.Min(batchSize,count-questions.Count);
@@ -379,15 +394,15 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
   if(questions.Count==0)return Results.Problem(string.IsNullOrEmpty(warning)?"No supported questions could be generated.":warning,statusCode:failureStatus);
   if (questions.Count < count)
   {
-      string summary = $"Generated {questions.Count} of {count} requested questions.";
+      string summary = $"Saved {questions.Count} of {count} questions. Retry with the same reviewer and settings to continue when AI budget is available.";
       warning = string.IsNullOrEmpty(warning) ? summary : $"{summary} {warning}";
   }
   else
   {
       warning = "";
-      if (cache.Count >= 32) cache.Remove(cache.Keys.First());
-      cache[cacheKey] = (questions.ToArray(), DateTimeOffset.UtcNow.AddHours(2));
   }
+  if (!cache.ContainsKey(cacheKey) && cache.Count >= 32) cache.Remove(cache.Keys.First());
+  cache[cacheKey] = (questions.ToArray(), DateTimeOffset.UtcNow.AddHours(2));
   return Results.Ok(new {questions,warning});
  }finally{if(registered)progress.TryRemove(id,out _);gate.Release();}
 });
