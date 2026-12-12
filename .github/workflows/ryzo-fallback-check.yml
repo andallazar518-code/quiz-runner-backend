@@ -1,9 +1,9 @@
 name: RYZO fallback regression checks
 on:
   push:
-    branches: [ryzo/fallback-reliability, ryzo/essential-ai-fixes, ryzo/quiz-recovery-fix]
+    branches: [ryzo/fallback-reliability, ryzo/essential-ai-fixes, ryzo/quiz-recovery-fix, ryzo/provider-quota-isolation]
   pull_request:
-    paths: ['Program.cs', 'Dockerfile', '.github/workflows/ryzo-fallback-check.yml']
+    paths: ['Program.cs', 'Dockerfile', 'database/ryzo_ai_provider_quota210.sql', '.github/workflows/ryzo-fallback-check.yml']
 permissions:
   contents: read
 jobs:
@@ -41,7 +41,7 @@ jobs:
               using var result = await SendQuizAsync(client, new { model = "test" }, "dummy-groq",
                   google ? "dummy-google" : null, legacy, "system", "synthetic prompt", 1000,
                   CancellationToken.None, (_, _) => {},
-                  () => { reserved++; return Task.FromResult("ok"); }, () => index, i => index = i);
+                  _ => { reserved++; return Task.FromResult("ok"); }, () => index, i => index = i);
               Check((int)result.StatusCode == final, name + ": wrong terminal status");
               Check(handler.Calls.SequenceEqual(expected), name + ": wrong model sequence");
               Check(reserved == expected.Length, name + ": each HTTP request must reserve once");
@@ -64,11 +64,38 @@ jobs:
           try
           {
               await SendQuizAsync(rejectedClient, new {}, "dummy-groq", "dummy-google", null, "s", "p", 1000,
-                  CancellationToken.None, (_,_)=>{}, ()=>Task.FromResult("user"), ()=>0, _=>{});
+                  CancellationToken.None, (_,_)=>{}, _=>Task.FromResult("user"), ()=>0, _=>{});
               throw new Exception("quota rejection unexpectedly succeeded");
           }
           catch (AiBudgetException e) { Check(e.Status==429 && rejected.Calls.Count==0, "quota must fail closed"); }
           Console.WriteLine("PASS user quota protection");
+          async Task QuotaCase(string name, string[] decisions, int[] expectedReservations, int[] expectedDelays, string[] expectedCalls, bool google=true, bool rejected=false, int startIndex=0)
+          {
+              int index=startIndex, pos=0;
+              var reservedIndexes=new List<int>();
+              var waits=new List<int>();
+              var handler=new FakeHandler(expectedCalls.Select(_=>200).ToArray());
+              using var client=new HttpClient(handler);
+              try
+              {
+                  using var result=await SendQuizAsync(client,new {},"dummy-groq",google?"dummy-google":null,null,"s","p",1000,
+                      CancellationToken.None,(_,_)=>{},i=>{reservedIndexes.Add(i);return Task.FromResult(decisions[pos++]);},()=>index,i=>index=i,
+                      (wait,ct)=>{waits.Add((int)wait.TotalSeconds);return Task.CompletedTask;});
+                  Check(!rejected && result.IsSuccessStatusCode,name+": unexpected success");
+              }
+              catch(AiBudgetException e){Check(rejected && e.Status==429,name+": unexpected rejection");}
+              Check(reservedIndexes.SequenceEqual(expectedReservations),name+": wrong reservation order");
+              Check(waits.SequenceEqual(expectedDelays),name+": wrong wait");
+              Check(handler.Calls.SequenceEqual(expectedCalls),name+": wrong provider call");
+              Console.WriteLine("PASS "+name);
+          }
+          await QuotaCase("Groq minute cap skips directly to Google",["provider_minute","ok"],[0,1],[],[a]);
+          await QuotaCase("Groq day cap skips directly to Google",["provider_day","ok"],[0,1],[],[a]);
+          await QuotaCase("Groq-only respects 60-second window",["provider_minute","ok"],[0,0],[60],[g],google:false);
+          await QuotaCase("Google group respects 35-second window",["provider_minute","ok"],[1,1],[35],[a],startIndex:1);
+          await QuotaCase("Both provider groups limited",["provider_minute","provider_minute","provider_minute"],[0,1,1],[35],[],rejected:true);
+          await QuotaCase("Shared request limit cannot be bypassed",["minute","minute"],[0,0],[35],[],rejected:true);
+          await QuotaCase("Groq daily limit without backup fails immediately",["provider_day"],[0],[],[],google:false,rejected:true);
           '''
           handler = r'''
           sealed class FakeHandler(int[] statuses) : HttpMessageHandler
@@ -203,3 +230,66 @@ jobs:
           Path(os.environ["RUNNER_TEMP"],"ryzo-checkpoint-tests","Program.cs").write_text(harness+"\n"+src[start:end]+"\n"+src[item_start:item_end]+"\n"+fake)
           PY
           dotnet run --project "$RUNNER_TEMP/ryzo-checkpoint-tests" --configuration Release
+      - name: Test provider reservation SQL in isolated PostgreSQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -d --name ryzo-quota-test -e POSTGRES_PASSWORD=synthetic postgres:16
+          trap 'docker rm -f ryzo-quota-test >/dev/null 2>&1 || true' EXIT
+          for i in $(seq 1 30); do
+            if docker exec ryzo-quota-test pg_isready -U postgres >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          docker exec -i ryzo-quota-test psql -v ON_ERROR_STOP=1 -U postgres <<'SQL'
+          CREATE ROLE anon;
+          CREATE ROLE authenticated;
+          CREATE ROLE service_role;
+          CREATE SCHEMA ryzo_ai204;
+          CREATE TABLE public.ryzo_admins(user_id uuid PRIMARY KEY);
+          CREATE TABLE ryzo_ai204.settings(id boolean PRIMARY KEY,paused boolean,tokens_24h integer,tokens_60s integer,requests_24h integer,requests_60s integer,user_tokens_24h integer);
+          INSERT INTO ryzo_ai204.settings VALUES(true,false,0,7000,800,20,60000);
+          CREATE TABLE ryzo_ai204.attempts(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,user_id uuid NOT NULL,reserved_at timestamptz NOT NULL,tokens integer NOT NULL,provider text,model text,reservation_id uuid UNIQUE,actual_tokens integer);
+          SQL
+          docker exec -i ryzo-quota-test psql -v ON_ERROR_STOP=1 -U postgres < database/ryzo_ai_provider_quota210.sql
+          docker exec -i ryzo-quota-test psql -v ON_ERROR_STOP=1 -U postgres <<'SQL'
+          DO $test$
+          DECLARE
+            u uuid:=gen_random_uuid();
+            rid uuid:=gen_random_uuid();
+            g text:='openai/gpt-oss-20b';
+            a text:='gemini-3.5-flash-lite';
+            b text:='gemini-4-hydrogen';
+          BEGIN
+            IF public.ryzo_ai_reserve210(u,7000,rid,'groq',g)<>'ok' THEN RAISE EXCEPTION 'Groq initial reservation'; END IF;
+            IF public.ryzo_ai_reserve210(u,1,rid,'groq',g)<>'invalid' THEN RAISE EXCEPTION 'Duplicate ID'; END IF;
+            IF public.ryzo_ai_reserve210(u,1,gen_random_uuid(),'groq',g)<>'provider_minute' THEN RAISE EXCEPTION 'Groq window'; END IF;
+            IF public.ryzo_ai_reserve210(u,7000,gen_random_uuid(),'google',a)<>'ok' THEN RAISE EXCEPTION 'Independent Google budget'; END IF;
+            IF public.ryzo_ai_reserve210(u,1,gen_random_uuid(),'google',b)<>'provider_minute' THEN RAISE EXCEPTION 'Google model switch bypass'; END IF;
+            UPDATE ryzo_ai204.attempts SET reserved_at=clock_timestamp()-interval '40 seconds';
+            IF public.ryzo_ai_reserve210(u,1,gen_random_uuid(),'groq',g)<>'provider_minute' THEN RAISE EXCEPTION 'Groq 60 second window'; END IF;
+            IF public.ryzo_ai_reserve210(u,1,gen_random_uuid(),'google',b)<>'ok' THEN RAISE EXCEPTION 'Google 35 second window'; END IF;
+            UPDATE ryzo_ai204.attempts SET actual_tokens=1000 WHERE reservation_id=rid;
+            IF public.ryzo_ai_reserve210(u,6000,gen_random_uuid(),'groq',g)<>'ok' THEN RAISE EXCEPTION 'Actual usage reconciliation'; END IF;
+            TRUNCATE ryzo_ai204.attempts;
+            INSERT INTO ryzo_ai204.attempts(user_id,reserved_at,tokens,provider,model,reservation_id)
+              SELECT u,clock_timestamp()-interval '2 minutes',6000,'groq',g,gen_random_uuid() FROM generate_series(1,10);
+            IF public.ryzo_ai_reserve210(u,1,gen_random_uuid(),'google',a)<>'user' THEN RAISE EXCEPTION 'Cross-provider player cap'; END IF;
+            INSERT INTO public.ryzo_admins VALUES(u);
+            INSERT INTO ryzo_ai204.attempts(user_id,reserved_at,tokens,provider,model,reservation_id)
+              SELECT u,clock_timestamp()-interval '2 minutes',7000,'groq',g,gen_random_uuid() FROM generate_series(1,20);
+            IF public.ryzo_ai_reserve210(u,1,gen_random_uuid(),'groq',g)<>'provider_day' THEN RAISE EXCEPTION 'Groq daily cap'; END IF;
+            IF public.ryzo_ai_reserve210(u,1,gen_random_uuid(),'google',a)<>'ok' THEN RAISE EXCEPTION 'Admin Google independent'; END IF;
+            UPDATE ryzo_ai204.settings SET requests_24h=1;
+            IF public.ryzo_ai_reserve210(u,1,gen_random_uuid(),'google',a)<>'day' THEN RAISE EXCEPTION 'Global daily request cap'; END IF;
+            UPDATE ryzo_ai204.settings SET requests_24h=800,requests_60s=1;
+            IF public.ryzo_ai_reserve210(u,1,gen_random_uuid(),'groq',g)<>'minute' THEN RAISE EXCEPTION 'Global short request cap'; END IF;
+            UPDATE ryzo_ai204.settings SET paused=true;
+            IF public.ryzo_ai_reserve210(u,1,gen_random_uuid(),'google',a)<>'paused' THEN RAISE EXCEPTION 'Pause bypass'; END IF;
+            IF public.ryzo_ai_reserve210(u,1,gen_random_uuid(),'google',g)<>'invalid' THEN RAISE EXCEPTION 'Invalid model accepted'; END IF;
+            IF has_function_privilege('anon','public.ryzo_ai_reserve210(uuid,integer,uuid,text,text)','execute')
+               OR has_function_privilege('authenticated','public.ryzo_ai_reserve210(uuid,integer,uuid,text,text)','execute')
+               OR NOT has_function_privilege('service_role','public.ryzo_ai_reserve210(uuid,integer,uuid,text,text)','execute')
+              THEN RAISE EXCEPTION 'Unexpected permissions'; END IF;
+            RAISE NOTICE 'PASS independent budgets, rate windows, actual usage, player/global protection, pause and permissions';
+          END $test$;
+          SQL
