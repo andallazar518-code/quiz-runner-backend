@@ -17,6 +17,8 @@ builder.WebHost.UseUrls($"http://0.0.0.0:{port}");
 builder.WebHost.ConfigureKestrel(o=>o.Limits.MaxRequestBodySize=22*1024*1024);
 builder.Services.AddHttpClient("groq", c=>c.Timeout=TimeSpan.FromSeconds(75));
 var app=builder.Build();
+// Quiz generation is serialized; keep provider cooldowns between requests in this process.
+var providerBlockedUntil = new Dictionary<int, DateTimeOffset>();
 // Preview 8: verify Supabase user sessions before accessing cloud AI.
 var supabaseUrl = (Environment.GetEnvironmentVariable("SUPABASE_URL") ?? "").TrimEnd('/');
 var publishableKey = Environment.GetEnvironmentVariable("SUPABASE_PUBLISHABLE_KEY");
@@ -391,13 +393,13 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
     Guid reservationId = Guid.Empty;
     using var response = await SendQuizAsync(client, payload, key, googleKey, legacyGroqKey, systemPrompt, userPrompt, maxCompletion, ct,
         (phase, wait) => Report(questions.Count, phase, wait), () => { reservationId = Guid.NewGuid(); return ReserveProviderAttemptAsync(userId, reserved, reservationId, ct); },
-        () => providerIndex, index => providerIndex = index);
+        () => providerIndex, index => providerIndex = index, providerBlockedUntil);
     if (!response.IsSuccessStatusCode)
     {
         Console.WriteLine($"Quiz provider returned HTTP {(int)response.StatusCode}.");
         failureStatus = (int)response.StatusCode == 429 ? 429 : 503;
         warning = failureStatus == 429
-            ? "The quiz generator is busy. Try again in a moment."
+            ? "Available quiz models are rate-limited. Try again later or use a saved reviewer."
             : "The quiz generator is temporarily unavailable. Try again later.";
         break;
     }
@@ -491,10 +493,30 @@ app.Run();
 static string[] GoogleQuizModels() => ["gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemma-4-31b-it"];
 static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object payload, string? groqKey, string? googleKey, string? legacyGroqKey,
  string systemPrompt, string userPrompt, int maxCompletion, CancellationToken ct,
- Action<string,double> report, Func<Task<string>> reserve, Func<int> currentProvider, Action<int> selectProvider)
+ Action<string,double> report, Func<Task<string>> reserve, Func<int> currentProvider, Action<int> selectProvider,
+ Dictionary<int,DateTimeOffset>? blockedUntil = null)
 {
  string[] googleModels = GoogleQuizModels();
+ blockedUntil ??= new Dictionary<int,DateTimeOffset>();
  while (true) {
+  ct.ThrowIfCancellationRequested();
+  int index = currentProvider();
+  bool groq = index <= 0;
+  bool hasNext = !string.IsNullOrWhiteSpace(googleKey) && index < googleModels.Length;
+  int nextIndex = index < 1 ? 1 : index + 1;
+  int bucket = groq ? 0 : index;
+  if (blockedUntil.TryGetValue(bucket, out var until))
+  {
+      if (until > DateTimeOffset.UtcNow)
+      {
+          if (!hasNext)
+              return new HttpResponseMessage(System.Net.HttpStatusCode.TooManyRequests);
+          selectProvider(nextIndex);
+          report("Trying backup quiz model", 0);
+          continue;
+      }
+      blockedUntil.Remove(bucket);
+  }
   string decision=await reserve();
   if(decision=="minute"){
    report("Shared AI budget cooling down",35);await Task.Delay(TimeSpan.FromSeconds(35),ct);decision=await reserve();
@@ -508,10 +530,6 @@ static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object p
           "too_large" => new AiBudgetException(422, "This quiz batch exceeds the AI budget. Request fewer questions."),
           _ => new AiBudgetException(503, "AI quota service is unavailable. Try later.")
       };
-  int index = currentProvider();
-  bool groq = index <= 0;
-  bool hasNext = !string.IsNullOrWhiteSpace(googleKey) && index < googleModels.Length;
-  int nextIndex = index < 1 ? 1 : index + 1;
   using var msg = new HttpRequestMessage(HttpMethod.Post, groq
       ? "https://api.groq.com/openai/v1/chat/completions"
       : $"https://generativelanguage.googleapis.com/v1beta/models/{googleModels[index - 1]}:generateContent");
@@ -545,6 +563,8 @@ static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object p
       continue;
   }
   int status=(int)response.StatusCode;
+  if (status == 429 || (status == 503 && response.Headers.RetryAfter is not null))
+      blockedUntil[bucket] = await ProviderRetryUntilAsync(response, groq, DateTimeOffset.UtcNow, ct);
   if (index == 0 && status == 401 && !string.IsNullOrWhiteSpace(legacyGroqKey) && legacyGroqKey != groqKey)
   {
       response.Dispose();
@@ -560,6 +580,64 @@ static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object p
   }
   return response;
  }
+}
+static async Task<DateTimeOffset> ProviderRetryUntilAsync(HttpResponseMessage response, bool groq, DateTimeOffset now, CancellationToken ct)
+{
+    var retry = response.Headers.RetryAfter;
+    var until = now.AddSeconds(60); // conservative default when no useful retry signal exists
+    if (retry?.Delta is TimeSpan delta && delta > TimeSpan.Zero)
+        until = delta < DateTimeOffset.MaxValue - now ? now + delta : DateTimeOffset.MaxValue;
+    else if (retry?.Date is DateTimeOffset date && date > now)
+        until = date;
+    if (!groq && (int)response.StatusCode == 429)
+    {
+        try
+        {
+            // Read only structured quota signals; never log raw provider errors or credentials.
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            if (doc.RootElement.TryGetProperty("error", out var error) &&
+                error.TryGetProperty("details", out var details) && details.ValueKind == JsonValueKind.Array)
+            {
+                DateTimeOffset? bodyUntil = null;
+                bool daily = false;
+                foreach (var detail in details.EnumerateArray())
+                {
+                    if (detail.ValueKind != JsonValueKind.Object || !detail.TryGetProperty("@type", out var type) || type.ValueKind != JsonValueKind.String) continue;
+                    string? kind = type.GetString();
+                    if (kind?.EndsWith("RetryInfo", StringComparison.Ordinal) == true &&
+                        detail.TryGetProperty("retryDelay", out var value) && value.ValueKind == JsonValueKind.String)
+                    {
+                        string? raw = value.GetString();
+                        if (raw is not null && raw.EndsWith("s", StringComparison.Ordinal) &&
+                            double.TryParse(raw[..^1], System.Globalization.NumberStyles.AllowDecimalPoint,
+                                System.Globalization.CultureInfo.InvariantCulture, out double seconds) &&
+                            double.IsFinite(seconds) && seconds > 0 && seconds <= 604800)
+                        {
+                            var candidate = now.AddSeconds(seconds);
+                            if (bodyUntil is null || candidate > bodyUntil.Value) bodyUntil = candidate;
+                        }
+                    }
+                    if (kind?.EndsWith("QuotaFailure", StringComparison.Ordinal) == true &&
+                        detail.TryGetProperty("violations", out var violations) && violations.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var violation in violations.EnumerateArray())
+                            if (violation.ValueKind == JsonValueKind.Object && violation.TryGetProperty("quotaId", out var id) &&
+                                id.ValueKind == JsonValueKind.String && id.GetString()!.Contains("PerDay", StringComparison.OrdinalIgnoreCase))
+                                daily = true;
+                    }
+                }
+                if (bodyUntil.HasValue)
+                {
+                    if (retry is null) until = bodyUntil.Value;
+                    else if (bodyUntil.Value > until) until = bodyUntil.Value;
+                }
+                if (daily && now.AddHours(24) > until) until = now.AddHours(24);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or HttpRequestException or IOException) { }
+    }
+    return until < now.AddSeconds(1) ? now.AddSeconds(1) : until;
 }
 static bool TryReadActualTokens(JsonElement root, bool groq, out int tokens)
 {
