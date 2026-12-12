@@ -417,7 +417,7 @@ static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object p
  while (true) {
   string decision=await reserve();
   if(decision=="minute"){
-   report("Shared AI budget cooling down",35);await Task.Delay(TimeSpan.FromSeconds(35),ct);decision=await reserve();
+   report("Shared AI budget cooling down",61);await Task.Delay(TimeSpan.FromSeconds(61),ct);decision=await reserve();
   }
   if (decision != "ok")
       throw decision switch
