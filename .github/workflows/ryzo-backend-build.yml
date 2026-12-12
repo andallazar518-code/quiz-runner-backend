@@ -1,0 +1,19 @@
+name: RYZO backend build
+on:
+  push:
+    branches: [ryzo/smart-ai-free-model-lineup]
+  pull_request:
+    branches: [main]
+    paths: ['QuizAiEngine.cs', 'Program.cs', 'QuizRunnerAI.csproj', 'Dockerfile', '.github/workflows/ryzo-backend-build.yml']
+permissions:
+  contents: read
+jobs:
+  docker-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Compile production Docker image
+        run: docker build --tag ryzo-backend-ci:local .
