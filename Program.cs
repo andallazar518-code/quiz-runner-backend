@@ -302,6 +302,7 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
       ? SpreadAcross(freshExcerpts, batches * 2)
       : SpreadAcross(chunks, batches * 2);
   var plannedPages = plannedExcerpts.Select(excerpt => excerpt.page).ToHashSet();
+  int stalledBatches = 0;
   for(int batch=0;batch<maxAttempts&&questions.Count<count;batch++){
    int n=Math.Min(batchSize,count-questions.Count);
    int maxCompletion = n <= 3 ? 1400 : 3200;
@@ -361,6 +362,8 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
         questions.Add(q);
         if (questions.Count == count) break;
     }
+    stalledBatches = questions.Count == countBeforeBatch ? stalledBatches + 1 : 0;
+    if (stalledBatches >= 2) { warning = "The source did not yield more supported questions. Try a broader document or fewer questions."; break; }
     Report(questions.Count,"Validating questions");
     Console.WriteLine($"Quiz progress: {questions.Count}/{count} validated questions.");
     if (questions.Count == countBeforeBatch &&
