@@ -1,9 +1,9 @@
 name: RYZO fallback regression checks
 on:
   push:
-    branches: [ryzo/fallback-reliability, ryzo/essential-ai-fixes, ryzo/quiz-recovery-fix]
+    branches: [ryzo/fallback-reliability, ryzo/essential-ai-fixes, ryzo/quiz-recovery-fix, ryzo/provider-retry-protection]
   pull_request:
-    paths: ['Program.cs', 'Dockerfile', '.github/workflows/ryzo-fallback-check.yml']
+    paths: ['Program.cs', 'Dockerfile', 'database/ryzo_optional_short_window_tokens.sql', '.github/workflows/ryzo-fallback-check.yml']
 permissions:
   contents: read
 jobs:
@@ -29,6 +29,7 @@ jobs:
           using System.Net;
           using System.Net.Http.Headers;
           using System.Net.Http.Json;
+          using System.Text.Json;
 
           static void Check(bool ok, string message) { if (!ok) throw new Exception(message); }
 
@@ -69,6 +70,45 @@ jobs:
           }
           catch (AiBudgetException e) { Check(e.Status==429 && rejected.Calls.Count==0, "quota must fail closed"); }
           Console.WriteLine("PASS user quota protection");
+          var now = DateTimeOffset.UtcNow;
+          using var limited = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+          limited.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromSeconds(95));
+          Check(await ProviderRetryUntilAsync(limited,true,now,CancellationToken.None)==now.AddSeconds(95),"retry-after delta");
+          limited.Headers.RetryAfter = new RetryConditionHeaderValue(now.AddMinutes(5));
+          Check(await ProviderRetryUntilAsync(limited,true,now,CancellationToken.None)==now.AddMinutes(5),"retry-after date");
+          limited.Headers.RetryAfter = null;
+          Check(await ProviderRetryUntilAsync(limited,true,now,CancellationToken.None)==now.AddSeconds(60),"missing header fallback");
+          limited.Content = new StringContent("""{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"12.5s"}]}}""");
+          Check(await ProviderRetryUntilAsync(limited,false,now,CancellationToken.None)==now.AddSeconds(12.5),"Google retry delay");
+          limited.Content = new StringContent("""{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]}}""");
+          Check(await ProviderRetryUntilAsync(limited,false,now,CancellationToken.None)==now.AddHours(24),"daily quota suppression");
+          limited.Content = new StringContent("not json");
+          Check(await ProviderRetryUntilAsync(limited,false,now,CancellationToken.None)==now.AddSeconds(60),"malformed provider response");
+          Console.WriteLine("PASS provider retry signals and conservative daily suppression");
+          var blocks = new Dictionary<int,DateTimeOffset>();
+          int pi=0, pc=0;
+          var rateHandler=new FakeHandler([429,200]);
+          using var rateClient=new HttpClient(rateHandler);
+          using var first=await SendQuizAsync(rateClient,new {},"dummy-groq","dummy-google",null,"s","p",1000,CancellationToken.None,(_,_)=>{},()=>{pc++;return Task.FromResult("ok");},()=>pi,i=>pi=i,blocks);
+          Check(first.IsSuccessStatusCode && blocks.ContainsKey(0) && pc==2,"rate-limited provider not remembered");
+          pi=0;pc=0;
+          var nextHandler=new FakeHandler([200]);
+          using var nextClient=new HttpClient(nextHandler);
+          using var second=await SendQuizAsync(nextClient,new {},"dummy-groq","dummy-google",null,"s","p",1000,CancellationToken.None,(_,_)=>{},()=>{pc++;return Task.FromResult("ok");},()=>pi,i=>pi=i,blocks);
+          Check(second.IsSuccessStatusCode && nextHandler.Calls.SequenceEqual(new[]{a}) && pc==1,"blocked primary consumed quota");
+          for(int i=0;i<=3;i++)blocks[i]=now.AddMinutes(5);
+          pi=0;pc=0;
+          var noneHandler=new FakeHandler([]);
+          using var noneClient=new HttpClient(noneHandler);
+          using var none=await SendQuizAsync(noneClient,new {},"dummy-groq","dummy-google",null,"s","p",1000,CancellationToken.None,(_,_)=>{},()=>{pc++;return Task.FromResult("ok");},()=>pi,i=>pi=i,blocks);
+          Check((int)none.StatusCode==429 && pc==0 && noneHandler.Calls.Count==0,"exhausted models made requests");
+          blocks[0]=now.AddSeconds(-1);
+          pi=0;pc=0;
+          var expiredHandler=new FakeHandler([200]);
+          using var expiredClient=new HttpClient(expiredHandler);
+          using var expired=await SendQuizAsync(expiredClient,new {},"dummy-groq","dummy-google",null,"s","p",1000,CancellationToken.None,(_,_)=>{},()=>{pc++;return Task.FromResult("ok");},()=>pi,i=>pi=i,blocks);
+          Check(expired.IsSuccessStatusCode && expiredHandler.Calls.SequenceEqual(new[]{g}) && pc==1 && !blocks.ContainsKey(0),"expired primary not re-enabled");
+          Console.WriteLine("PASS rate-limit memory, skipping before reservation, exhausted models, expiry");
           '''
           handler = r'''
           sealed class FakeHandler(int[] statuses) : HttpMessageHandler
@@ -203,3 +243,53 @@ jobs:
           Path(os.environ["RUNNER_TEMP"],"ryzo-checkpoint-tests","Program.cs").write_text(harness+"\n"+src[start:end]+"\n"+src[item_start:item_end]+"\n"+fake)
           PY
           dotnet run --project "$RUNNER_TEMP/ryzo-checkpoint-tests" --configuration Release
+      - name: Test optional shared token cap in isolated PostgreSQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -d --name ryzo-quota-test -e POSTGRES_PASSWORD=synthetic postgres:16
+          trap 'docker rm -f ryzo-quota-test >/dev/null 2>&1 || true' EXIT
+          for i in $(seq 1 30); do
+            if docker exec ryzo-quota-test pg_isready -U postgres >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          docker exec -i ryzo-quota-test psql -v ON_ERROR_STOP=1 -U postgres <<'SQL'
+          CREATE ROLE anon;
+          CREATE ROLE authenticated;
+          CREATE ROLE service_role;
+          CREATE SCHEMA ryzo_ai204;
+          CREATE TABLE public.ryzo_admins(user_id uuid PRIMARY KEY);
+          CREATE TABLE ryzo_ai204.settings(id boolean PRIMARY KEY,paused boolean,tokens_24h integer,tokens_60s integer CONSTRAINT settings_tokens_60s_check CHECK(tokens_60s BETWEEN 1000 AND 7000),requests_24h integer,requests_60s integer,user_tokens_24h integer);
+          INSERT INTO ryzo_ai204.settings VALUES(true,false,0,7000,800,20,60000);
+          CREATE TABLE ryzo_ai204.attempts(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,user_id uuid NOT NULL,reserved_at timestamptz NOT NULL,tokens integer NOT NULL,provider text,model text,reservation_id uuid UNIQUE,actual_tokens integer);
+          SQL
+          docker exec -i ryzo-quota-test psql -v ON_ERROR_STOP=1 -U postgres --single-transaction < database/ryzo_optional_short_window_tokens.sql
+          docker exec -i ryzo-quota-test psql -v ON_ERROR_STOP=1 -U postgres <<'SQL'
+          DO $test$
+          DECLARE
+            u uuid:=gen_random_uuid();
+            rid uuid:=gen_random_uuid();
+          BEGIN
+            IF public.ryzo_ai_reserve208(u,7000,rid)<>'ok' THEN RAISE EXCEPTION 'initial reservation'; END IF;
+            IF public.ryzo_ai_reserve208(u,1,gen_random_uuid())<>'minute' THEN RAISE EXCEPTION 'existing cap changed'; END IF;
+            UPDATE ryzo_ai204.settings SET tokens_60s=0;
+            IF public.ryzo_ai_reserve208(u,7000,gen_random_uuid())<>'ok' THEN RAISE EXCEPTION 'zero should disable shared tokens'; END IF;
+            IF public.ryzo_ai_reserve208(u,7001,gen_random_uuid())<>'invalid' THEN RAISE EXCEPTION 'batch ceiling bypass'; END IF;
+            IF public.ryzo_ai_reserve208(u,1,rid)<>'invalid' THEN RAISE EXCEPTION 'duplicate reservation'; END IF;
+            UPDATE ryzo_ai204.settings SET requests_60s=2;
+            IF public.ryzo_ai_reserve208(u,1,gen_random_uuid())<>'minute' THEN RAISE EXCEPTION 'shared request cap bypass'; END IF;
+            UPDATE ryzo_ai204.settings SET requests_60s=20,user_tokens_24h=14000;
+            IF public.ryzo_ai_reserve208(u,1,gen_random_uuid())<>'user' THEN RAISE EXCEPTION 'player cap bypass'; END IF;
+            UPDATE ryzo_ai204.attempts SET actual_tokens=1 WHERE reservation_id=rid;
+            IF public.ryzo_ai_reserve208(u,1,gen_random_uuid())<>'ok' THEN RAISE EXCEPTION 'settlement not accounted'; END IF;
+            UPDATE ryzo_ai204.settings SET requests_24h=3;
+            IF public.ryzo_ai_reserve208(u,1,gen_random_uuid())<>'day' THEN RAISE EXCEPTION 'daily requests bypass'; END IF;
+            UPDATE ryzo_ai204.settings SET requests_24h=800,paused=true;
+            IF public.ryzo_ai_reserve208(u,1,gen_random_uuid())<>'paused' THEN RAISE EXCEPTION 'pause bypass'; END IF;
+            IF has_function_privilege('anon','public.ryzo_ai_reserve208(uuid,integer,uuid)','execute')
+               OR has_function_privilege('authenticated','public.ryzo_ai_reserve208(uuid,integer,uuid)','execute')
+               OR NOT has_function_privilege('service_role','public.ryzo_ai_reserve208(uuid,integer,uuid)','execute')
+              THEN RAISE EXCEPTION 'Unexpected permissions'; END IF;
+            RAISE NOTICE 'PASS optional shared tokens, unchanged batch ceiling, player/global protection, actual usage, pause and permissions';
+          END $test$;
+          SQL
