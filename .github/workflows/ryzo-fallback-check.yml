@@ -1,7 +1,7 @@
 name: RYZO fallback regression checks
 on:
   push:
-    branches: [ryzo/fallback-reliability, ryzo/essential-ai-fixes]
+    branches: [ryzo/fallback-reliability, ryzo/essential-ai-fixes, ryzo/quiz-recovery-fix]
   pull_request:
     paths: ['Program.cs', 'Dockerfile', '.github/workflows/ryzo-fallback-check.yml']
 permissions:
@@ -127,3 +127,79 @@ jobs:
           Path(os.environ["RUNNER_TEMP"],"ryzo-essential-tests","Program.cs").write_text(harness+"\n"+src[start:end])
           PY
           dotnet run --project "$RUNNER_TEMP/ryzo-essential-tests" --configuration Release
+      - name: Test checkpoint load and save with simulated Supabase responses
+        shell: bash
+        run: |
+          dotnet new console --framework net8.0 --no-restore -o "$RUNNER_TEMP/ryzo-checkpoint-tests"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          src = Path("Program.cs").read_text()
+          start = src.index("async Task<(bool Allowed, Item[] Items)?> LoadQuizCheckpointAsync(")
+          end = src.index("var key=Environment.GetEnvironmentVariable",start)
+          item_start = src.index("record Item(")
+          item_end = src.index("record Quiz(", item_start)
+          harness = r'''
+          using System.Net;
+          using System.Net.Http.Json;
+          using System.Text.Json;
+          using System.Text.Json.Serialization;
+          static void Check(bool ok,string message){if(!ok)throw new Exception(message);}
+          var owner = Guid.NewGuid();
+          var cacheKey = new string('A',64);
+          string supabaseUrl = "https://example.invalid";
+          string secretKey = "synthetic-service-key";
+          var handler = new FakeCheckpointHandler();
+          using var supabase = new HttpClient(handler);
+          var item = new Item("What is the answer?","Easy",["One","Two","Three"],1,"Because two.",1,"Synthetic evidence","page 1");
+          handler.Result = """{"allowed":true,"items":[]}""";
+          var empty = await LoadQuizCheckpointAsync(owner,cacheKey,CancellationToken.None);
+          Check(empty.HasValue && empty.Value.Allowed && empty.Value.Items.Length==0,"empty checkpoint");
+          handler.Result = JsonSerializer.Serialize(new {allowed=true,items=new[]{item}},new JsonSerializerOptions(JsonSerializerDefaults.Web));
+          var recovered=await LoadQuizCheckpointAsync(owner,cacheKey,CancellationToken.None);
+          Check(recovered.HasValue && recovered.Value.Items.Length==1 && recovered.Value.Items[0].correct==1 &&
+                recovered.Value.Items[0].answers[1]=="Two" && recovered.Value.Items[0].evidence==item.evidence,"recovered question changed");
+          Check(handler.Path.EndsWith("ryzo_quiz_checkpoint_get209"),"wrong read endpoint");
+          using(var body=JsonDocument.Parse(handler.Body))
+          {
+              Check(body.RootElement.GetProperty("p_user_id").GetGuid()==owner,"wrong read owner");
+              Check(body.RootElement.GetProperty("p_cache_key").GetString()==cacheKey,"wrong cache key");
+          }
+          handler.Result="""{"allowed":false,"items":[]}""";
+          var denied=await LoadQuizCheckpointAsync(owner,cacheKey,CancellationToken.None);
+          Check(denied.HasValue && !denied.Value.Allowed,"access denial ignored");
+          handler.Status=503;
+          Check(await LoadQuizCheckpointAsync(owner,cacheKey,CancellationToken.None)==null,"unavailable read not handled");
+          Check(!await SaveQuizCheckpointAsync(owner,cacheKey,[item]),"unavailable write falsely reported saved");
+          handler.Status=200;handler.Result="true";
+          Check(await SaveQuizCheckpointAsync(owner,cacheKey,[item]),"valid write failed");
+          Check(handler.Path.EndsWith("ryzo_quiz_checkpoint_put209"),"wrong write endpoint");
+          using(var body=JsonDocument.Parse(handler.Body))
+          {
+              Check(body.RootElement.GetProperty("p_user_id").GetGuid()==owner,"wrong write owner");
+              Check(body.RootElement.GetProperty("p_items")[0].GetProperty("correct").GetInt32()==1,"stored answer changed");
+          }
+          handler.Result="false";
+          Check(!await SaveQuizCheckpointAsync(owner,cacheKey,[item]),"rejected write falsely reported saved");
+          handler.Result="{}";
+          Check(await LoadQuizCheckpointAsync(owner,cacheKey,CancellationToken.None)==null,"invalid response accepted");
+          Console.WriteLine("PASS checkpoint recovery, owner and key binding, access denial, and write failure handling");
+          '''
+          fake = r'''
+          sealed class FakeCheckpointHandler : HttpMessageHandler
+          {
+              public string Result = "{}";
+              public int Status = 200;
+              public string Path = "";
+              public string Body = "";
+              protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
+              {
+                  Path = request.RequestUri!.AbsolutePath;
+                  Body = await request.Content!.ReadAsStringAsync(ct);
+                  return new HttpResponseMessage((HttpStatusCode)Status){Content=new StringContent(Result)};
+              }
+          }
+          '''
+          Path(os.environ["RUNNER_TEMP"],"ryzo-checkpoint-tests","Program.cs").write_text(harness+"\n"+src[start:end]+"\n"+src[item_start:item_end]+"\n"+fake)
+          PY
+          dotnet run --project "$RUNNER_TEMP/ryzo-checkpoint-tests" --configuration Release
