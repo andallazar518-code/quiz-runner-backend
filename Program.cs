@@ -292,7 +292,7 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
       if (allowed == false) return Results.Problem("Daily AI generation limit reached.", statusCode:429);
   }
   var questions = new List<Item>(previouslyApproved);
-  var seen = new HashSet<string>(questions.Select(q => Normalize(q.question)), StringComparer.OrdinalIgnoreCase);
+  var seen = new HashSet<string>(questions.Select(q => QuestionKey(q.question)), StringComparer.OrdinalIgnoreCase);
   var client=factory.CreateClient("groq");string warning="";
   int providerIndex = string.IsNullOrWhiteSpace(key) ? 1 : 0;
   int batches=(count-questions.Count+batchSize-1)/batchSize; int maxAttempts=batches+1; int failureStatus=422;
@@ -357,7 +357,7 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
     var result=JsonSerializer.Deserialize<Quiz>(content??"",json);
     foreach (var q in ReadValidQuestions(result, json, difficulty, chosen))
     {
-        if (!seen.Add(Normalize(q.question))) continue;
+        if (!seen.Add(QuestionKey(q.question))) continue;
         questions.Add(q);
         if (questions.Count == count) break;
     }
@@ -480,6 +480,7 @@ static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object p
  }
 }
 static string Normalize(string s)=>Regex.Replace(s.Trim(),@"\s+"," ");
+static string QuestionKey(string s)=>Regex.Replace(Normalize(s).ToLowerInvariant(),@"[^\\p{L}\\p{N}]+","");
 static IEnumerable<Item> ReadValidQuestions(
     Quiz? quiz, JsonSerializerOptions options, string difficulty,
     IReadOnlyList<(int page, string text, string label)> excerpts)
