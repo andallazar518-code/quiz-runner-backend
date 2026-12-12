@@ -27,11 +27,15 @@ jobs:
           docker run --detach --rm --name ryzo-runtime-smoke --env PORT=10000 -p 127.0.0.1::10000 ryzo-fallback-check:local
           trap 'docker rm --force ryzo-runtime-smoke >/dev/null 2>&1 || true' EXIT
           endpoint="http://$(docker port ryzo-runtime-smoke 10000/tcp)/health"
-          if ! curl -fsS --retry 15 --retry-connrefused --retry-delay 1 --max-time 3 "$endpoint" \
-            | python3 -c 'import json,sys; assert json.load(sys.stdin)["status"] == "ok"'; then
-            docker logs ryzo-runtime-smoke
-            exit 1
-          fi
+          for attempt in {1..20}; do
+            if curl -fsS --noproxy '*' --connect-timeout 2 --max-time 3 "$endpoint" -o "$RUNNER_TEMP/ryzo-health.json" 2>/dev/null; then
+              python3 -c 'import json,sys; assert json.load(sys.stdin)["status"] == "ok"' < "$RUNNER_TEMP/ryzo-health.json"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs ryzo-runtime-smoke
+          exit 1
       - name: Test PDF and plain-text reading with offline fixtures
         shell: bash
         run: |
