@@ -19,8 +19,10 @@ sealed class QuizAiEngine(HttpClient quotaClient, string supabaseUrl, string? se
         [
             new("groq", "openai/gpt-oss-20b", groq),
             new("google", "gemini-3.5-flash-lite", google),
-            new("groq", "openai/gpt-oss-120b", groq),
+            new("google", "gemma-4-26b-a4b-it", google),
             new("groq", "qwen/qwen3.8-27b", groq),
+            new("google", "gemini-3.8-flash", google),
+            new("google", "gemma-4-31b-it", google),
             new("google", "gemini-4-hydrogen", google)
         ];
     }
@@ -170,7 +172,9 @@ sealed class QuizAiEngine(HttpClient quotaClient, string supabaseUrl, string? se
         google.Content = JsonContent.Create(new
         {
             contents = new[] { new { role = "user", parts = new[] { new { text = system + "\n\n" + prompt } } } },
-            generationConfig = new { temperature = 0.3, maxOutputTokens = maxCompletion, responseMimeType = "application/json" }
+            generationConfig = model.Id.StartsWith("gemma-", StringComparison.Ordinal)
+                ? (object)new { temperature = 0.3, maxOutputTokens = maxCompletion }
+                : new { temperature = 0.3, maxOutputTokens = maxCompletion, responseMimeType = "application/json" }
         });
         return google;
     }
