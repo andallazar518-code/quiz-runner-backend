@@ -102,9 +102,14 @@ sealed class QuizAiEngine(HttpClient quotaClient, string supabaseUrl, string? se
                     if (status == 429 || status is 500 or 502 or 503 or 504)
                     {
                         limited |= status == 429;
-                        cooldownSeconds = CooldownSeconds(response, status == 429 ? 60 : 15);
-                        canWait |= status == 429 && cooldownSeconds <= 60;
-                        cooledProviders.Add(model.Provider);
+                        // A provider-wide quota error is different from a temporary model failure.
+                        // Preserve the legacy path while allowing smart-mode model failover on 5xx.
+                        if (status == 429 || !smartQuotaEnabled)
+                        {
+                            cooldownSeconds = CooldownSeconds(response, status == 429 ? 60 : 15);
+                            canWait |= status == 429 && cooldownSeconds <= 60;
+                            cooledProviders.Add(model.Provider);
+                        }
                     }
                     Console.WriteLine($"Quiz model {model.Id} returned HTTP {status}.");
                     report("Trying another quiz model", 0);
@@ -151,18 +156,20 @@ sealed class QuizAiEngine(HttpClient quotaClient, string supabaseUrl, string? se
         throw new AiBudgetException(503, "No verified free quiz model is currently available.");
     }
 
-    private static HttpRequestMessage BuildRequest(Model model, string system, string prompt, int maxCompletion)
+    private HttpRequestMessage BuildRequest(Model model, string system, string prompt, int maxCompletion)
     {
         if (model.Provider == "groq")
         {
             var request = new HttpRequestMessage(HttpMethod.Post, "https://api.groq.com/openai/v1/chat/completions");
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", model.Key);
-            request.Content = JsonContent.Create(new
+            var body = new Dictionary<string, object>
             {
-                model = model.Id, temperature = 0.3, max_completion_tokens = maxCompletion, reasoning_effort = "low",
-                response_format = new { type = "json_object" },
-                messages = new[] { new { role = "system", content = system }, new { role = "user", content = prompt } }
-            });
+                ["model"] = model.Id, ["temperature"] = 0.3, ["max_completion_tokens"] = maxCompletion,
+                ["response_format"] = new { type = "json_object" },
+                ["messages"] = new[] { new { role = "system", content = system }, new { role = "user", content = prompt } }
+            };
+            if (smartQuotaEnabled && model.Id == "openai/gpt-oss-20b") body["reasoning_effort"] = "low";
+            request.Content = JsonContent.Create(body);
             return request;
         }
 
@@ -177,7 +184,7 @@ sealed class QuizAiEngine(HttpClient quotaClient, string supabaseUrl, string? se
         return google;
     }
 
-    private static Dictionary<string, object> GoogleConfig(string id, int maxCompletion)
+    private Dictionary<string, object> GoogleConfig(string id, int maxCompletion)
     {
         var config = new Dictionary<string, object>
         {
@@ -186,7 +193,14 @@ sealed class QuizAiEngine(HttpClient quotaClient, string supabaseUrl, string? se
         };
         bool gemma = id.StartsWith("gemma-", StringComparison.Ordinal);
         if (!gemma) config["responseMimeType"] = "application/json";
-        config["thinkingConfig"] = new { thinkingLevel = gemma || id == "gemini-3.5-flash-lite" ? "MINIMAL" : "LOW" };
+        if (!smartQuotaEnabled) return config;
+        if (!gemma)
+        {
+            config["thinkingConfig"] = new { thinkingLevel = id == "gemini-3.5-flash-lite" ? "MINIMAL" : "LOW" };
+            config["responseJsonSchema"] = JsonSerializer.Deserialize<JsonElement>("""
+                {"type":"object","properties":{"questions":{"type":"array","items":{"type":"object","properties":{"question":{"type":"string"},"difficulty":{"type":"string","enum":["Easy","Medium","Hard"]},"answers":{"type":"array","items":{"type":"string"}},"correct":{"type":"integer"},"explanation":{"type":"string"},"sourcePage":{"type":"integer"},"evidence":{"type":"string"}},"required":["question","difficulty","answers","correct","explanation","sourcePage","evidence"]}}},"required":["questions"]}
+                """);
+        }
         return config;
     }
 
