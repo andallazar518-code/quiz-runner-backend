@@ -3,7 +3,6 @@ WORKDIR /src
 COPY QuizRunnerAI.csproj .
 RUN dotnet restore
 COPY Program.cs .
-COPY QuizAiEngine.cs .
 RUN dotnet publish -c Release -o /out --no-restore
 FROM mcr.microsoft.com/dotnet/aspnet:8.0
 WORKDIR /app
