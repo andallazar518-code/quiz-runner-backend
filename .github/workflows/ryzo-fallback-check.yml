@@ -1,0 +1,90 @@
+name: RYZO fallback regression checks
+on:
+  push:
+    branches: [ryzo/fallback-reliability]
+  pull_request:
+    paths: ['Program.cs', 'Dockerfile', '.github/workflows/ryzo-fallback-check.yml']
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Compile production Docker image
+        run: docker build --tag ryzo-fallback-check:local .
+      - name: Test existing fallback method with fake HTTP responses
+        shell: bash
+        run: |
+          dotnet new console --framework net8.0 --no-restore -o "$RUNNER_TEMP/ryzo-fallback-tests"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          src = Path("Program.cs").read_text()
+          start = src.index("static string[] GoogleQuizModels()")
+          end = src.index("static string Normalize(", start)
+          budget = src[src.index("sealed class AiBudgetException"):].strip()
+          harness = r'''
+          using System.Net;
+          using System.Net.Http.Headers;
+          using System.Net.Http.Json;
+
+          static void Check(bool ok, string message) { if (!ok) throw new Exception(message); }
+
+          async Task RunCase(string name, int[] statuses, string[] expected, int startIndex = 0,
+              bool google = true, int final = 200, string? legacy = null)
+          {
+              int index = startIndex, reserved = 0;
+              var handler = new FakeHandler(statuses);
+              using var client = new HttpClient(handler);
+              using var result = await SendQuizAsync(client, new { model = "test" }, "dummy-groq",
+                  google ? "dummy-google" : null, legacy, "system", "synthetic prompt", 1000,
+                  CancellationToken.None, (_, _) => {},
+                  () => { reserved++; return Task.FromResult("ok"); }, () => index, i => index = i);
+              Check((int)result.StatusCode == final, name + ": wrong terminal status");
+              Check(handler.Calls.SequenceEqual(expected), name + ": wrong model sequence");
+              Check(reserved == expected.Length, name + ": each HTTP request must reserve once");
+              Console.WriteLine("PASS " + name);
+          }
+          const string g = "api.groq.com/openai/v1/chat/completions";
+          const string a = "generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent";
+          const string b = "generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent";
+          const string c = "generativelanguage.googleapis.com/v1beta/models/gemma-4-31b-it:generateContent";
+          await RunCase("primary success", [200], [g]);
+          await RunCase("429 then Google 400 and 403", [429,400,403,200], [g,a,b,c]);
+          await RunCase("temporary service failure and network exception", [503,-1,200], [g,a,b]);
+          await RunCase("Google-only fallback", [401,200], [a,b], 1);
+          await RunCase("all models exhausted", [429,429,429,429], [g,a,b,c], final:429);
+          await RunCase("no configured backup", [503], [g], google:false, final:503);
+          await RunCase("legacy key single retry", [401,200], [g,g], google:false, legacy:"dummy-legacy");
+          await RunCase("last model fails without looping", [503], [c], 3, final:503);
+          var rejected = new FakeHandler([]);
+          using var rejectedClient = new HttpClient(rejected);
+          try
+          {
+              await SendQuizAsync(rejectedClient, new {}, "dummy-groq", "dummy-google", null, "s", "p", 1000,
+                  CancellationToken.None, (_,_)=>{}, ()=>Task.FromResult("user"), ()=>0, _=>{});
+              throw new Exception("quota rejection unexpectedly succeeded");
+          }
+          catch (AiBudgetException e) { Check(e.Status==429 && rejected.Calls.Count==0, "quota must fail closed"); }
+          Console.WriteLine("PASS user quota protection");
+          '''
+          handler = r'''
+          sealed class FakeHandler(int[] statuses) : HttpMessageHandler
+          {
+              public List<string> Calls { get; } = new();
+              protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+              {
+                  ct.ThrowIfCancellationRequested();
+                  int i=Calls.Count;
+                  Calls.Add(request.RequestUri!.Host + request.RequestUri.AbsolutePath);
+                  if (i>=statuses.Length) throw new Exception("unexpected additional provider request");
+                  if (statuses[i]==-1) throw new HttpRequestException("simulated network error");
+                  return Task.FromResult(new HttpResponseMessage((HttpStatusCode)statuses[i]) { Content = new StringContent("{}") });
+              }
+          }
+          '''
+          Path(os.environ["RUNNER_TEMP"], "ryzo-fallback-tests", "Program.cs").write_text(harness+"\n"+src[start:end]+"\n"+budget+"\n"+handler)
+          PY
+          dotnet run --project "$RUNNER_TEMP/ryzo-fallback-tests" --configuration Release
