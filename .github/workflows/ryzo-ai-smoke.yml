@@ -28,8 +28,8 @@ jobs:
               ("google", "gemma-4-26b-a4b-it"),
               ("google", "gemma-4-31b-it"),
           ]
-          system = 'Return only a JSON object with a questions array. Each item must have question, difficulty, answers (3 strings), correct (0-based integer), explanation, sourcePage, and evidence. Use only the source.'
-          prompt = 'Generate one easy question. [PAGE 1] Water freezes at zero degrees Celsius.'
+          system = 'Return only a JSON object with a questions array. Each item must have question (nonempty string), difficulty (exactly Easy), answers (3 distinct nonempty strings), correct (0-based integer), explanation (nonempty short sentence), sourcePage (integer 1), and evidence (verbatim quote at least 12 characters). Use only the source. Do not return null or omit fields.'
+          prompt = 'Generate exactly one question. Difficulty: Easy. Language: English. [PAGE 1] Water freezes at zero degrees Celsius.'
           failed = 0
           for provider, model in models:
               key = os.environ.get("GROQ_API_KEY" if provider == "groq" else "GOOGLE_AI_API_KEY", "")
@@ -70,14 +70,15 @@ jobs:
                   assert type(q["correct"]) is int and 0 <= q["correct"] < 3, "correct index"
                   assert q["sourcePage"] == 1, "source page"
                   assert isinstance(q["evidence"], str) and q["evidence"] in "Water freezes at zero degrees Celsius." and len(q["evidence"]) >= 12, "evidence"
-                  assert q["difficulty"] in ("Easy", "Medium", "Hard") and isinstance(q["explanation"], str), "difficulty or explanation"
+                  assert q["difficulty"] == "Easy", "difficulty label"
+                  assert isinstance(q["explanation"], str) and q["explanation"].strip(), "missing explanation"
                   print(model, "PASS: quiz JSON", "total_tokens=", tokens, flush=True)
               except urllib.error.HTTPError as e:
                   try:
                       err = json.loads(e.read()).get("error", {})
                       code = err.get("code", err.get("status", ""))
                       code = str(code)
-                      allowed = {"model_permission_denied", "model_not_found", "permission_denied", "PERMISSION_DENIED", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "INVALID_ARGUMENT", "403", "503", "429", "400"}
+                      allowed = {"model_permission_denied", "model_not_found", "permission_denied", "model_permission_blocked_org", "model_permission_blocked_project", "organization_restricted", "project_restricted", "PERMISSION_DENIED", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "INVALID_ARGUMENT", "403", "503", "429", "400"}
                   except Exception:
                       code = ""
                       allowed = set()
