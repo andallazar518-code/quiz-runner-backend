@@ -12,13 +12,81 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
       - name: Compile production Docker image
         run: docker build --tag ryzo-fallback-check:local .
+      - name: Verify the container health endpoint without provider credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --detach --rm --name ryzo-runtime-smoke --env PORT=10000 -p 127.0.0.1::10000 ryzo-fallback-check:local
+          trap 'docker rm --force ryzo-runtime-smoke >/dev/null 2>&1 || true' EXIT
+          endpoint="http://$(docker port ryzo-runtime-smoke 10000/tcp)/health"
+          if ! curl -fsS --retry 15 --retry-connrefused --retry-delay 1 --max-time 3 "$endpoint" \
+            | python3 -c 'import json,sys; assert json.load(sys.stdin)["status"] == "ok"'; then
+            docker logs ryzo-runtime-smoke
+            exit 1
+          fi
+      - name: Test PDF and plain-text reading with offline fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet new console --framework net10.0 --no-restore -o "$RUNNER_TEMP/ryzo-document-tests"
+          pdfpig_version=$(python3 -c 'import xml.etree.ElementTree as x; print(next(e.attrib["Version"] for e in x.parse("QuizRunnerAI.csproj").iter("PackageReference") if e.attrib["Include"] == "PdfPig"))')
+          dotnet add "$RUNNER_TEMP/ryzo-document-tests" package PdfPig --version "$pdfpig_version"
+          python3 - <<'PYCODE'
+          import os
+          from pathlib import Path
+          src = Path("Program.cs").read_text()
+          start = src.index("static IEnumerable<(string label,string text)> Extract(")
+          end = src.index("record Item(", start)
+          harness = r"""
+          using System.Globalization;
+          using System.IO.Compression;
+          using System.Text;
+          using System.Text.RegularExpressions;
+          using System.Xml;
+          using System.Xml.Linq;
+          using UglyToad.PdfPig;
+          using UglyToad.PdfPig.DocumentLayoutAnalysis.TextExtractor;
+          const string expected = "RYZO PDF fixture";
+          var stream = $"BT /F1 12 Tf 72 720 Td ({expected}) Tj ET";
+          var objects = new[] {
+              "<< /Type /Catalog /Pages 2 0 R >>",
+              "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+              "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+              "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+              $"<< /Length {Encoding.ASCII.GetByteCount(stream)} >>\nstream\n{stream}\nendstream"
+          };
+          var pdf = new StringBuilder("%PDF-1.4\n");
+          var offsets = new List<int>();
+          foreach (var body in objects)
+          {
+              offsets.Add(pdf.Length);
+              pdf.Append($"{offsets.Count} 0 obj\n{body}\nendobj\n");
+          }
+          int xref = pdf.Length;
+          pdf.Append($"xref\n0 {offsets.Count+1}\n0000000000 65535 f \n");
+          foreach (int offset in offsets) pdf.Append(offset.ToString("D10", CultureInfo.InvariantCulture)).Append(" 00000 n \n");
+          pdf.Append($"trailer\n<< /Size {offsets.Count+1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n");
+          var page = Extract(Encoding.ASCII.GetBytes(pdf.ToString()), ".pdf", default).Single();
+          if (page.label != "page 1" || !page.text.Contains(expected, StringComparison.Ordinal)) throw new Exception("PDF fixture was not read");
+          var note = Extract(Encoding.UTF8.GetBytes("RYZO notes fixture"), ".txt", default).Single();
+          if (note.text != "RYZO notes fixture") throw new Exception("Text fixture was not read");
+          Console.WriteLine("PASS PDF and plain-text extraction");
+          """
+          Path(os.environ["RUNNER_TEMP"], "ryzo-document-tests", "Program.cs").write_text(harness + "\n" + src[start:end])
+          PYCODE
+          dotnet run --project "$RUNNER_TEMP/ryzo-document-tests" --configuration Release
       - name: Test existing fallback method with fake HTTP responses
         shell: bash
         run: |
-          dotnet new console --framework net8.0 --no-restore -o "$RUNNER_TEMP/ryzo-fallback-tests"
+          dotnet new console --framework net10.0 --no-restore -o "$RUNNER_TEMP/ryzo-fallback-tests"
           python3 - <<'PY'
           import os
           from pathlib import Path
@@ -145,7 +213,7 @@ jobs:
       - name: Test token usage parsing and duplicate-question protection
         shell: bash
         run: |
-          dotnet new console --framework net8.0 --no-restore -o "$RUNNER_TEMP/ryzo-essential-tests"
+          dotnet new console --framework net10.0 --no-restore -o "$RUNNER_TEMP/ryzo-essential-tests"
           python3 - <<'PY'
           import os
           from pathlib import Path
@@ -184,7 +252,7 @@ jobs:
       - name: Test checkpoint load and save with simulated Supabase responses
         shell: bash
         run: |
-          dotnet new console --framework net8.0 --no-restore -o "$RUNNER_TEMP/ryzo-checkpoint-tests"
+          dotnet new console --framework net10.0 --no-restore -o "$RUNNER_TEMP/ryzo-checkpoint-tests"
           python3 - <<'PY'
           import os
           from pathlib import Path
