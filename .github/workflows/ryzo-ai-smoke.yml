@@ -4,6 +4,12 @@ on:
     branches: [ryzo/smart-ai-free-model-lineup]
     paths: ['.github/workflows/ryzo-ai-smoke.yml']
   workflow_dispatch:
+    inputs:
+      model:
+        description: "Single model to test, or all for an explicit full test"
+        required: true
+        default: "gemini-3.5-flash-lite"
+        type: string
 permissions:
   contents: read
 jobs:
@@ -13,6 +19,7 @@ jobs:
     env:
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       GOOGLE_AI_API_KEY: ${{ secrets.GOOGLE_AI_API_KEY }}
+      TEST_MODEL: ${{ inputs.model || 'gemini-3.5-flash-lite' }}
     steps:
       - name: Test candidate models with synthetic quiz text
         shell: bash
@@ -31,6 +38,10 @@ jobs:
           system = 'Return only a JSON object with a questions array. Each item must have question (nonempty string), difficulty (exactly Easy), answers (3 distinct nonempty strings), correct (0-based integer), explanation (nonempty short sentence), sourcePage (integer 1), and evidence (verbatim quote at least 12 characters). Use only the source. Do not return null or omit fields.'
           prompt = 'Generate exactly one question. Difficulty: Easy. Language: English. [PAGE 1] Water freezes at zero degrees Celsius.'
           failed = 0
+          target = os.environ["TEST_MODEL"]
+          models = [(p,m) for p,m in models if target == "all" or m == target]
+          if not models:
+              raise SystemExit("Unknown model selection")
           for provider, model in models:
               key = os.environ.get("GROQ_API_KEY" if provider == "groq" else "GOOGLE_AI_API_KEY", "")
               if not key:
@@ -40,13 +51,17 @@ jobs:
               if provider == "groq":
                   url = "https://api.groq.com/openai/v1/chat/completions"
                   headers = {"Authorization": "Bearer " + key}
-                  body = {"model": model, "temperature": 0.3, "max_completion_tokens": 1024, "reasoning_effort": "low", "response_format": {"type": "json_object"}, "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
+                  body = {"model": model, "temperature": 0.3, "max_completion_tokens": 1024, "response_format": {"type": "json_object"}, "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
+                  if model == "openai/gpt-oss-20b":
+                      body["reasoning_effort"] = "low"
               else:
                   url = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent"
                   headers = {"x-goog-api-key": key}
-                  config = {"temperature": 0.3, "maxOutputTokens": 1024, "thinkingConfig": {"thinkingLevel": "MINIMAL" if model.startswith("gemma-") or model == "gemini-3.5-flash-lite" else "LOW"}}
+                  config = {"temperature": 0.3, "maxOutputTokens": 1024}
                   if not model.startswith("gemma-"):
                       config["responseMimeType"] = "application/json"
+                      config["thinkingConfig"] = {"thinkingLevel": "MINIMAL" if model == "gemini-3.5-flash-lite" else "LOW"}
+                      config["responseJsonSchema"] = {"type":"object","properties":{"questions":{"type":"array","items":{"type":"object","properties":{"question":{"type":"string"},"difficulty":{"type":"string","enum":["Easy","Medium","Hard"]},"answers":{"type":"array","items":{"type":"string"}},"correct":{"type":"integer"},"explanation":{"type":"string"},"sourcePage":{"type":"integer"},"evidence":{"type":"string"}},"required":["question","difficulty","answers","correct","explanation","sourcePage","evidence"]}}},"required":["questions"]}
                   body = {"contents": [{"role": "user", "parts": [{"text": system + "\n\n" + prompt}]}], "generationConfig": config}
               headers["Content-Type"] = "application/json"
               try:
@@ -63,12 +78,15 @@ jobs:
                   if output.startswith("```") and output.endswith("```"):
                       output = output.split("\n", 1)[1][:-3].strip()
                   quiz = json.loads(output)
+                  assert isinstance(quiz, dict), "quiz object"
+                  assert isinstance(quiz.get("questions"), list) and quiz["questions"], "questions array"
                   q = quiz["questions"][0]
+                  assert isinstance(q, dict), "question object"
                   assert isinstance(q["question"], str) and q["question"].strip(), "question"
                   assert isinstance(q["answers"], list) and len(q["answers"]) == 3, "answer count"
                   assert all(isinstance(a, str) and a.strip() for a in q["answers"]), "answers"
                   assert type(q["correct"]) is int and 0 <= q["correct"] < 3, "correct index"
-                  assert q["sourcePage"] == 1, "source page"
+                  assert type(q["sourcePage"]) is int and q["sourcePage"] == 1, "source page"
                   assert isinstance(q["evidence"], str) and q["evidence"] in "Water freezes at zero degrees Celsius." and len(q["evidence"]) >= 12, "evidence"
                   assert q["difficulty"] == "Easy", "difficulty label"
                   assert isinstance(q["explanation"], str) and q["explanation"].strip(), "missing explanation"
