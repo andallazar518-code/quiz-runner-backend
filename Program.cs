@@ -345,6 +345,9 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
       return Results.Ok(new { questions = previouslyApproved, warning = "Loaded from server cache; no new AI generation." });
   if (previouslyApproved.Length == 0)
   {
+      // Don't spend a player's daily generation when every configured model is already cooling down.
+      if (AllConfiguredQuizProvidersCoolingDown(key, googleKey, providerBlockedUntil, DateTimeOffset.UtcNow))
+          return Results.Problem("Available quiz models are rate-limited. No daily generation was used. Try again later.", statusCode:429);
       var allowed = await ReserveAiUsageAsync(userId, count, ct);
       if (allowed is null) return Results.Problem("AI usage service unavailable.", statusCode:503);
       if (allowed == false) return Results.Problem("Daily AI generation limit reached.", statusCode:429);
@@ -491,6 +494,22 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
 });
 app.Run();
 static string[] GoogleQuizModels() => ["gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemma-4-31b-it"];
+static bool AllConfiguredQuizProvidersCoolingDown(string? groqKey, string? googleKey,
+    IReadOnlyDictionary<int, DateTimeOffset> blockedUntil, DateTimeOffset now)
+{
+    bool hasGroq = !string.IsNullOrWhiteSpace(groqKey);
+    bool hasGoogle = !string.IsNullOrWhiteSpace(googleKey);
+    if (hasGroq && (!blockedUntil.TryGetValue(0, out var groqUntil) || groqUntil <= now))
+        return false;
+
+    if (hasGoogle)
+        for (int index = 1; index <= GoogleQuizModels().Length; index++)
+            if (!blockedUntil.TryGetValue(index, out var googleUntil) || googleUntil <= now)
+                return false;
+
+    return hasGroq || hasGoogle;
+}
+
 static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object payload, string? groqKey, string? googleKey, string? legacyGroqKey,
  string systemPrompt, string userPrompt, int maxCompletion, CancellationToken ct,
  Action<string,double> report, Func<Task<string>> reserve, Func<int> currentProvider, Action<int> selectProvider,

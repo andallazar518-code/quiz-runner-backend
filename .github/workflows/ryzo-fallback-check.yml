@@ -1,9 +1,10 @@
 name: RYZO fallback regression checks
 on:
   push:
-    branches: [ryzo/fallback-reliability, ryzo/essential-ai-fixes, ryzo/quiz-recovery-fix, ryzo/provider-retry-protection]
+    branches: [main, 'ryzo/**']
+    paths: ['Program.cs', 'Dockerfile', 'QuizRunnerAI.csproj', 'database/ryzo_optional_short_window_tokens.sql', '.github/workflows/ryzo-fallback-check.yml']
   pull_request:
-    paths: ['Program.cs', 'Dockerfile', 'database/ryzo_optional_short_window_tokens.sql', '.github/workflows/ryzo-fallback-check.yml']
+    paths: ['Program.cs', 'Dockerfile', 'QuizRunnerAI.csproj', 'database/ryzo_optional_short_window_tokens.sql', '.github/workflows/ryzo-fallback-check.yml']
 permissions:
   contents: read
 jobs:
@@ -85,6 +86,19 @@ jobs:
           limited.Content = new StringContent("not json");
           Check(await ProviderRetryUntilAsync(limited,false,now,CancellationToken.None)==now.AddSeconds(60),"malformed provider response");
           Console.WriteLine("PASS provider retry signals and conservative daily suppression");
+          var future = now.AddMinutes(10);
+          var admissionBlocks = new Dictionary<int,DateTimeOffset> { [0] = future, [1] = future, [2] = future, [3] = future };
+          Check(AllConfiguredQuizProvidersCoolingDown("g","a",admissionBlocks,now), "all models cooling must skip daily generation charge");
+          Check(AllConfiguredQuizProvidersCoolingDown("g",null,admissionBlocks,now), "ignore unconfigured Google models");
+          Check(AllConfiguredQuizProvidersCoolingDown(null,"a",admissionBlocks,now), "ignore unconfigured Groq model");
+          Check(!AllConfiguredQuizProvidersCoolingDown(null,null,admissionBlocks,now), "no configured model is not a cooldown");
+          admissionBlocks.Remove(3);
+          Check(!AllConfiguredQuizProvidersCoolingDown("g","a",admissionBlocks,now), "healthy fallback must keep admission open");
+          admissionBlocks[3]=future;
+          admissionBlocks[0]=now;
+          Check(!AllConfiguredQuizProvidersCoolingDown("g","a",admissionBlocks,now), "expired primary must keep admission open");
+          Check(AllConfiguredQuizProvidersCoolingDown(null,"a",admissionBlocks,now), "expired but unconfigured primary must be ignored");
+          Console.WriteLine("PASS daily quiz admission provider cooldown checks");
           var blocks = new Dictionary<int,DateTimeOffset>();
           int pi=0, pc=0;
           var rateHandler=new FakeHandler([429,200]);
