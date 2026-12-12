@@ -1,7 +1,7 @@
 name: RYZO fallback regression checks
 on:
   push:
-    branches: [ryzo/fallback-reliability]
+    branches: [ryzo/fallback-reliability, ryzo/adaptive-quiz-batches]
   pull_request:
     paths: ['Program.cs', 'Dockerfile', '.github/workflows/ryzo-fallback-check.yml']
 permissions:
@@ -23,7 +23,7 @@ jobs:
           from pathlib import Path
           src = Path("Program.cs").read_text()
           start = src.index("static string[] GoogleQuizModels()")
-          end = src.index("static string Normalize(", start)
+          end = src.index("static int NextQuizBatchSize(", start)
           budget = src[src.index("sealed class AiBudgetException"):].strip()
           harness = r'''
           using System.Net;
@@ -88,3 +88,73 @@ jobs:
           Path(os.environ["RUNNER_TEMP"], "ryzo-fallback-tests", "Program.cs").write_text(harness+"\n"+src[start:end]+"\n"+budget+"\n"+handler)
           PY
           dotnet run --project "$RUNNER_TEMP/ryzo-fallback-tests" --configuration Release
+      - name: Test adaptive batching and correct-answer shuffling
+        shell: bash
+        run: |
+          dotnet new console --framework net8.0 --no-restore -o "$RUNNER_TEMP/ryzo-quiz-quality-tests"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          src = Path("Program.cs").read_text()
+          start = src.index("static int NextQuizBatchSize(")
+          end = src.index("static string Normalize(", start)
+          item_start = src.index("record Item(")
+          item_end = src.index("record Quiz(", item_start)
+          harness = r'''
+          using System.Security.Cryptography;
+          using System.Text.RegularExpressions;
+          using System.Text.Json.Serialization;
+          static void Check(bool ok, string message) { if (!ok) throw new Exception(message); }
+
+          Check(NextQuizBatchSize(10,10,10)==10, "full batch should remain at 10");
+          Check(NextQuizBatchSize(10,10,5)==6, "partial result should reduce target");
+          Check(NextQuizBatchSize(10,10,0)==5, "empty result should shrink target");
+          Check(NextQuizBatchSize(3,3,0)==3, "batch floor");
+          Check(NextQuizBatchSize(5,5,5)==6, "successful batch recovers gradually");
+          Check(NextQuizBatchSize(5,2,2)==6, "final small batch remains valid");
+          for(int size=3;size<=10;size++)
+              for(int requested=1;requested<=size;requested++)
+                  for(int received=0;received<=requested;received++)
+                  {
+                      int next=NextQuizBatchSize(size,requested,received);
+                      Check(next>=3 && next<=10,"adaptive batch outside safe limits");
+                  }
+          Console.WriteLine("PASS adaptive batch boundaries");
+
+          var generated = new List<Item>();
+          for(int i=0;i<30;i++)
+          {
+              string[] answers = ["Correct fact", "Wrong fact one", "Wrong fact two"];
+              var original = new Item($"Question {i}", "Easy", answers, 0, "A supported explanation.", 1, "Source evidence");
+              var shuffled = ShuffleQuizAnswers(original, generated);
+              Check(shuffled.correct>=0 && shuffled.correct<=2, "correct index invalid");
+              Check(shuffled.answers[shuffled.correct] == original.answers[original.correct], "correct answer changed");
+              Check(shuffled.answers.OrderBy(x=>x).SequenceEqual(original.answers.OrderBy(x=>x)), "answer set changed");
+              Check(shuffled.explanation==original.explanation && shuffled.sourcePage==original.sourcePage &&
+                    shuffled.evidence==original.evidence, "evidence or explanation changed");
+              Check(original.answers[0]=="Correct fact", "original question mutated");
+              generated.Add(shuffled);
+          }
+          var counts = Enumerable.Range(0,3).Select(i=>generated.Count(q=>q.correct==i)).ToArray();
+          Check(counts.All(n=>n==10), "correct-answer distribution is not balanced");
+          Console.WriteLine("PASS 30-question answer distribution and answer integrity");
+
+          var sensitive = new Item("Which statement is true?","Easy",["First fact","Second fact","All of the above"],2,
+              "All of the above are correct.",1,"Source evidence");
+          Check(ReferenceEquals(ShuffleQuizAnswers(sensitive,generated),sensitive),"order-sensitive answer changed");
+          var explained = new Item("Choose the fact","Easy",["A fact","Wrong","Another wrong"],0,
+              "Option A is correct.",1,"Source evidence");
+          Check(ReferenceEquals(ShuffleQuizAnswers(explained,generated),explained),"order-sensitive explanation changed");
+          Console.WriteLine("PASS order-sensitive items are preserved");
+
+          var resumed = new List<Item>(generated.Take(11));
+          var sample = new Item("Additional question","Easy",["Wrong one","Correct fact","Wrong two"],1,
+              "A supported explanation.",1,"Source evidence");
+          var extra=ShuffleQuizAnswers(sample,resumed);
+          Check(extra.answers[extra.correct]=="Correct fact","resumed correct answer changed");
+          Check(resumed.Count==11,"existing quiz was modified");
+          Console.WriteLine("PASS partial quiz resume integrity");
+          '''
+          Path(os.environ["RUNNER_TEMP"],"ryzo-quiz-quality-tests","Program.cs").write_text(harness+"\n"+src[start:end]+"\n"+src[item_start:item_end])
+          PY
+          dotnet run --project "$RUNNER_TEMP/ryzo-quiz-quality-tests" --configuration Release
