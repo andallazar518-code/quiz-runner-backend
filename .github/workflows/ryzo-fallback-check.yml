@@ -1,7 +1,7 @@
 name: RYZO fallback regression checks
 on:
   push:
-    branches: [ryzo/fallback-reliability]
+    branches: [ryzo/fallback-reliability, ryzo/essential-ai-fixes]
   pull_request:
     paths: ['Program.cs', 'Dockerfile', '.github/workflows/ryzo-fallback-check.yml']
 permissions:
@@ -23,7 +23,7 @@ jobs:
           from pathlib import Path
           src = Path("Program.cs").read_text()
           start = src.index("static string[] GoogleQuizModels()")
-          end = src.index("static string Normalize(", start)
+          end = src.index("static bool TryReadActualTokens(", start)
           budget = src[src.index("sealed class AiBudgetException"):].strip()
           harness = r'''
           using System.Net;
@@ -88,3 +88,42 @@ jobs:
           Path(os.environ["RUNNER_TEMP"], "ryzo-fallback-tests", "Program.cs").write_text(harness+"\n"+src[start:end]+"\n"+budget+"\n"+handler)
           PY
           dotnet run --project "$RUNNER_TEMP/ryzo-fallback-tests" --configuration Release
+      - name: Test token usage parsing and duplicate-question protection
+        shell: bash
+        run: |
+          dotnet new console --framework net8.0 --no-restore -o "$RUNNER_TEMP/ryzo-essential-tests"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          src = Path("Program.cs").read_text()
+          start = src.index("static bool TryReadActualTokens(")
+          end = src.index("static IEnumerable<Item> ReadValidQuestions(", start)
+          harness = r'''
+          using System.Text.Json;
+          using System.Text.RegularExpressions;
+          static void Check(bool ok, string message) { if (!ok) throw new Exception(message); }
+          static void Usage(string json, bool groq, int expected)
+          {
+              using var doc = JsonDocument.Parse(json);
+              bool ok = TryReadActualTokens(doc.RootElement, groq, out int actual);
+              Check(ok == (expected>0), "usage recognition failed");
+              if (ok) Check(actual==expected, "wrong token count");
+          }
+          Usage("""{"usage":{"total_tokens":1329}}""",true,1329);
+          Usage("""{"usageMetadata":{"totalTokenCount":2100}}""",false,2100);
+          Usage("""{"usage":{"total_tokens":9000}}""",true,9000);
+          Usage("""{"usage":{"total_tokens":0}}""",true,0);
+          Usage("""{"usage":{"total_tokens":"1329"}}""",true,0);
+          Usage("""{"usageMetadata":null}""",false,0);
+          Usage("""{}""",true,0);
+          Usage("""[]""",false,0);
+          Console.WriteLine("PASS Groq and Google usage parsing and missing usage handling");
+          Check(QuestionKey("What is C#?") != QuestionKey("What is C++?"), "distinct programming languages collapsed");
+          Check(QuestionKey("What is C?") != QuestionKey("What is C#?"), "distinct programming languages collapsed");
+          Check(QuestionKey("What is 1.5?") != QuestionKey("What is 15?"), "decimal collapsed");
+          Check(QuestionKey("  WHAT  IS C#? ") == QuestionKey("What is C#!"), "case or trailing punctuation duplicate missed");
+          Console.WriteLine("PASS distinct questions and normalized duplicate detection");
+          '''
+          Path(os.environ["RUNNER_TEMP"],"ryzo-essential-tests","Program.cs").write_text(harness+"\n"+src[start:end])
+          PY
+          dotnet run --project "$RUNNER_TEMP/ryzo-essential-tests" --configuration Release

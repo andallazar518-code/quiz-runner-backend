@@ -95,19 +95,35 @@ async Task<bool?> ReserveAiUsageAsync(Guid userId, int count, CancellationToken 
 }
 
 // Service-role RPC, fail closed on unavailable quota store. No client-supplied usage estimates.
-async Task<string> ReserveProviderAttemptAsync(Guid userId, int tokens, CancellationToken ct)
+async Task<string> ReserveProviderAttemptAsync(Guid userId, int tokens, Guid reservationId, CancellationToken ct)
 {
     try
     {
-        using var msg = new HttpRequestMessage(HttpMethod.Post, supabaseUrl + "/rest/v1/rpc/ryzo_ai_attempt204");
+        using var msg = new HttpRequestMessage(HttpMethod.Post, supabaseUrl + "/rest/v1/rpc/ryzo_ai_reserve208");
         msg.Headers.Add("apikey", secretKey!);
-        msg.Content = JsonContent.Create(new { p_user_id = userId, p_tokens = tokens });
+        msg.Content = JsonContent.Create(new { p_user_id = userId, p_tokens = tokens, p_reservation_id = reservationId });
         using var response = await supabase.SendAsync(msg, ct);
         if (!response.IsSuccessStatusCode) return "unavailable";
         return JsonSerializer.Deserialize<string>(await response.Content.ReadAsStringAsync(ct)) ?? "unavailable";
     }
     catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
     catch { return "unavailable"; }
+}
+
+async Task SettleProviderAttemptAsync(Guid userId, Guid reservationId, int actualTokens)
+{
+    if (reservationId == Guid.Empty || actualTokens <= 0) return;
+    try
+    {
+        using var msg = new HttpRequestMessage(HttpMethod.Post, supabaseUrl + "/rest/v1/rpc/ryzo_ai_settle208");
+        msg.Headers.Add("apikey", secretKey!);
+        msg.Content = JsonContent.Create(new { p_user_id = userId, p_reservation_id = reservationId, p_actual_tokens = actualTokens });
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var response = await supabase.SendAsync(msg, timeout.Token);
+        if (!response.IsSuccessStatusCode || !JsonSerializer.Deserialize<bool>(await response.Content.ReadAsStringAsync(timeout.Token)))
+            Console.WriteLine("AI token settlement unavailable; reservation retained.");
+    }
+    catch { Console.WriteLine("AI token settlement unavailable; reservation retained."); }
 }
 
 var key=Environment.GetEnvironmentVariable("GROQ_API_KEY");
@@ -332,8 +348,9 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
    int countBeforeBatch = questions.Count;
    var payload=new {model="openai/gpt-oss-20b",temperature=0.3,max_completion_tokens=maxCompletion,response_format=new {type="json_object"},messages=new[]{new {role="system",content=systemPrompt},new {role="user",content=userPrompt}}};
    try {
+    Guid reservationId = Guid.Empty;
     using var response = await SendQuizAsync(client, payload, key, googleKey, legacyGroqKey, systemPrompt, userPrompt, maxCompletion, ct,
-        (phase, wait) => Report(questions.Count, phase, wait), () => ReserveProviderAttemptAsync(userId, reserved, ct),
+        (phase, wait) => Report(questions.Count, phase, wait), () => { reservationId = Guid.NewGuid(); return ReserveProviderAttemptAsync(userId, reserved, reservationId, ct); },
         () => providerIndex, index => providerIndex = index);
     if (!response.IsSuccessStatusCode)
     {
@@ -345,7 +362,11 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
         break;
     }
     using var doc=JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
-    if(doc.RootElement.TryGetProperty("usage",out var usage)&&usage.TryGetProperty("total_tokens",out var actual)&&actual.TryGetInt32(out var used))Console.WriteLine($"AI attempt reserved={reserved}; provider total_tokens={used}");
+    if (TryReadActualTokens(doc.RootElement, providerIndex <= 0, out int used))
+    {
+        await SettleProviderAttemptAsync(userId, reservationId, used);
+        Console.WriteLine($"AI attempt reserved={reserved}; provider total_tokens={used}");
+    }
     string? content = providerIndex <= 0
         ? doc.RootElement.GetProperty("choices")[0].GetProperty("message").GetProperty("content").GetString()
         : string.Concat(doc.RootElement.GetProperty("candidates")[0].GetProperty("content").GetProperty("parts")
@@ -490,8 +511,18 @@ static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object p
   return response;
  }
 }
+static bool TryReadActualTokens(JsonElement root, bool groq, out int tokens)
+{
+    tokens = 0;
+    if (root.ValueKind != JsonValueKind.Object ||
+        !root.TryGetProperty(groq ? "usage" : "usageMetadata", out var usage) ||
+        usage.ValueKind != JsonValueKind.Object ||
+        !usage.TryGetProperty(groq ? "total_tokens" : "totalTokenCount", out var total) ||
+        total.ValueKind != JsonValueKind.Number) return false;
+    return total.TryGetInt32(out tokens) && tokens > 0;
+}
 static string Normalize(string s)=>Regex.Replace(s.Trim(),@"\s+"," ");
-static string QuestionKey(string s)=>Regex.Replace(Normalize(s).ToLowerInvariant(),@"[^\p{L}\p{N}]+","");
+static string QuestionKey(string s)=>Normalize(s).ToLowerInvariant().TrimEnd('?','!','.', ' ');
 static IEnumerable<Item> ReadValidQuestions(
     Quiz? quiz, JsonSerializerOptions options, string difficulty,
     IReadOnlyList<(int page, string text, string label)> excerpts)
