@@ -126,6 +126,39 @@ async Task SettleProviderAttemptAsync(Guid userId, Guid reservationId, int actua
     catch { Console.WriteLine("AI token settlement unavailable; reservation retained."); }
 }
 
+async Task<(bool Allowed, Item[] Items)?> LoadQuizCheckpointAsync(Guid userId, string checkpointKey, CancellationToken ct)
+{
+    try
+    {
+        using var msg = new HttpRequestMessage(HttpMethod.Post, supabaseUrl + "/rest/v1/rpc/ryzo_quiz_checkpoint_get209");
+        msg.Headers.Add("apikey", secretKey!);
+        msg.Content = JsonContent.Create(new { p_user_id = userId, p_cache_key = checkpointKey });
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(8));
+        using var response = await supabase.SendAsync(msg, timeout.Token);
+        if (!response.IsSuccessStatusCode) return null;
+        using var data = JsonDocument.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
+        bool allowed = data.RootElement.GetProperty("allowed").GetBoolean();
+        var items = data.RootElement.GetProperty("items").Deserialize<Item[]>(new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        return items is null ? null : (allowed, items);
+    }
+    catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+    catch { return null; }
+}
+async Task<bool> SaveQuizCheckpointAsync(Guid userId, string checkpointKey, Item[] items)
+{
+    try
+    {
+        using var msg = new HttpRequestMessage(HttpMethod.Post, supabaseUrl + "/rest/v1/rpc/ryzo_quiz_checkpoint_put209");
+        msg.Headers.Add("apikey", secretKey!);
+        msg.Content = JsonContent.Create(new { p_user_id = userId, p_cache_key = checkpointKey, p_items = items });
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var response = await supabase.SendAsync(msg, timeout.Token);
+        return response.IsSuccessStatusCode && JsonSerializer.Deserialize<bool>(await response.Content.ReadAsStringAsync(timeout.Token));
+    }
+    catch { return false; }
+}
+
 var key=Environment.GetEnvironmentVariable("GROQ_API_KEY");
  var googleKey=Environment.GetEnvironmentVariable("GOOGLE_AI_API_KEY");
  var legacyGroqKey = string.IsNullOrWhiteSpace(googleKey)
@@ -276,7 +309,7 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
   string difficulty=form["difficulty"].ToString(), language=form["language"].ToString();
   if(!new[]{"Mixed","Easy","Medium","Hard"}.Contains(difficulty)||!new[]{"English","Filipino","Document language"}.Contains(language)) return Results.BadRequest("Invalid options.");
   var chunks=new List<(int page,string text,string label)>();
-  string cacheKey=""; int chars=0;
+  string cacheKey=""; string checkpointKey=""; int chars=0; bool checkpointSaved=false;
   Item[] previouslyApproved = [];
   void Add(string label, string text)
   {
@@ -292,15 +325,22 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
    }
    if(!string.IsNullOrWhiteSpace(pasted)){hash.AppendData(Encoding.UTF8.GetBytes("PASTED:"+pasted));Add("Pasted reviewer text",pasted);}
    cacheKey=$"{userId}:"+Convert.ToHexString(hash.GetHashAndReset())+":"+count+":"+difficulty+":"+language;
+   checkpointKey=Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(cacheKey)));
    foreach(var expired in cache.Where(x=>x.Value.Expires<=DateTimeOffset.UtcNow).Select(x=>x.Key).ToArray())cache.Remove(expired);
-   if (cache.TryGetValue(cacheKey, out var saved))
-   {
-       if (saved.Items.Length >= count)
-           return Results.Ok(new { questions = saved.Items, warning = "Loaded from server cache; no new AI generation." });
-       previouslyApproved = saved.Items;
-   }
   }catch(OperationCanceledException){throw;}catch(InvalidDataException e){return Results.BadRequest(e.Message);}catch{return Results.BadRequest("Unable to read document. Check that it is supported, readable and not encrypted.");}
   if(chunks.Count==0)return Results.BadRequest("No readable text. Scanned documents require OCR first.");
+  var checkpoint = await LoadQuizCheckpointAsync(userId, checkpointKey, ct);
+  if (checkpoint is null) return Results.Problem("Quiz recovery service unavailable. Retry shortly.", statusCode:503);
+  if (!checkpoint.Value.Allowed) return Results.Problem("AI generation is unavailable for this account.", statusCode:403);
+  previouslyApproved = checkpoint.Value.Items;
+  checkpointSaved = previouslyApproved.Length > 0;
+  if (cache.TryGetValue(cacheKey, out var saved) && saved.Items.Length > previouslyApproved.Length)
+  {
+      previouslyApproved = saved.Items;
+      checkpointSaved = await SaveQuizCheckpointAsync(userId, checkpointKey, previouslyApproved);
+  }
+  if (previouslyApproved.Length >= count)
+      return Results.Ok(new { questions = previouslyApproved, warning = "Loaded from server cache; no new AI generation." });
   if (previouslyApproved.Length == 0)
   {
       var allowed = await ReserveAiUsageAsync(userId, count, ct);
@@ -382,6 +422,14 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
         questions.Add(q);
         if (questions.Count == count) break;
     }
+    if (questions.Count > countBeforeBatch)
+    {
+        var snapshot = questions.ToArray();
+        if (!cache.ContainsKey(cacheKey) && cache.Count >= 32) cache.Remove(cache.Keys.First());
+        cache[cacheKey] = (snapshot, DateTimeOffset.UtcNow.AddHours(2));
+        checkpointSaved = await SaveQuizCheckpointAsync(userId, checkpointKey, snapshot);
+        if (!checkpointSaved) Console.WriteLine("AI checkpoint persistence unavailable; memory copy retained.");
+    }
     Report(questions.Count,"Validating questions");
     Console.WriteLine($"Quiz progress: {questions.Count}/{count} validated questions.");
     if (questions.Count == countBeforeBatch)
@@ -425,7 +473,9 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
   if(questions.Count==0)return Results.Problem(string.IsNullOrEmpty(warning)?"No supported questions could be generated.":warning,statusCode:failureStatus);
   if (questions.Count < count)
   {
-      string summary = $"Saved {questions.Count} of {count} questions. Retry with the same reviewer and settings to continue when AI budget is available.";
+      string summary = checkpointSaved
+          ? $"Saved {questions.Count} of {count} questions. Retry with the same reviewer and settings to continue when AI budget is available."
+          : $"Generated {questions.Count} of {count} questions. Server recovery storage is unavailable; keep the returned questions.";
       warning = string.IsNullOrEmpty(warning) ? summary : $"{summary} {warning}";
   }
   else
