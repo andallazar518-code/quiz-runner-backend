@@ -95,13 +95,13 @@ async Task<bool?> ReserveAiUsageAsync(Guid userId, int count, CancellationToken 
 }
 
 // Service-role RPC, fail closed on unavailable quota store. No client-supplied usage estimates.
-async Task<string> ReserveProviderAttemptAsync(Guid userId, int tokens, Guid reservationId, CancellationToken ct)
+async Task<string> ReserveProviderAttemptAsync(Guid userId, int tokens, Guid reservationId, int providerIndex, CancellationToken ct)
 {
     try
     {
-        using var msg = new HttpRequestMessage(HttpMethod.Post, supabaseUrl + "/rest/v1/rpc/ryzo_ai_reserve208");
+        using var msg = new HttpRequestMessage(HttpMethod.Post, supabaseUrl + "/rest/v1/rpc/ryzo_ai_reserve210");
         msg.Headers.Add("apikey", secretKey!);
-        msg.Content = JsonContent.Create(new { p_user_id = userId, p_tokens = tokens, p_reservation_id = reservationId });
+        msg.Content = JsonContent.Create(new { p_user_id = userId, p_tokens = tokens, p_reservation_id = reservationId, p_provider = providerIndex <= 0 ? "groq" : "google", p_model = providerIndex <= 0 ? "openai/gpt-oss-20b" : GoogleQuizModels()[providerIndex - 1] });
         using var response = await supabase.SendAsync(msg, ct);
         if (!response.IsSuccessStatusCode) return "unavailable";
         return JsonSerializer.Deserialize<string>(await response.Content.ReadAsStringAsync(ct)) ?? "unavailable";
@@ -390,7 +390,7 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
    try {
     Guid reservationId = Guid.Empty;
     using var response = await SendQuizAsync(client, payload, key, googleKey, legacyGroqKey, systemPrompt, userPrompt, maxCompletion, ct,
-        (phase, wait) => Report(questions.Count, phase, wait), () => { reservationId = Guid.NewGuid(); return ReserveProviderAttemptAsync(userId, reserved, reservationId, ct); },
+        (phase, wait) => Report(questions.Count, phase, wait), index => { reservationId = Guid.NewGuid(); return ReserveProviderAttemptAsync(userId, reserved, reservationId, index, ct); },
         () => providerIndex, index => providerIndex = index);
     if (!response.IsSuccessStatusCode)
     {
@@ -491,27 +491,48 @@ app.Run();
 static string[] GoogleQuizModels() => ["gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemma-4-31b-it"];
 static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object payload, string? groqKey, string? googleKey, string? legacyGroqKey,
  string systemPrompt, string userPrompt, int maxCompletion, CancellationToken ct,
- Action<string,double> report, Func<Task<string>> reserve, Func<int> currentProvider, Action<int> selectProvider)
+ Action<string,double> report, Func<int,Task<string>> reserve, Func<int> currentProvider, Action<int> selectProvider, Func<TimeSpan,CancellationToken,Task>? delay = null)
 {
  string[] googleModels = GoogleQuizModels();
  while (true) {
-  string decision=await reserve();
-  if(decision=="minute"){
-   report("Shared AI budget cooling down",35);await Task.Delay(TimeSpan.FromSeconds(35),ct);decision=await reserve();
+  ct.ThrowIfCancellationRequested();
+  int index = currentProvider();
+  bool groq = index <= 0;
+  bool hasNext = !string.IsNullOrWhiteSpace(googleKey) && index < googleModels.Length;
+  int nextIndex = index < 1 ? 1 : index + 1;
+  string decision=await reserve(index);
+  // A Groq-specific limit must not block the independent Google budget.
+  if (groq && hasNext && (decision == "provider_minute" || decision == "provider_day"))
+  {
+      selectProvider(nextIndex);
+      report("Trying backup quiz model", 0);
+      continue;
+  }
+  if (decision == "minute" || decision == "provider_minute")
+  {
+      int seconds = decision == "provider_minute" && groq ? 60 : 35;
+      report("Shared AI budget cooling down", seconds);
+      if (delay is null) await Task.Delay(TimeSpan.FromSeconds(seconds), ct);
+      else await delay(TimeSpan.FromSeconds(seconds), ct);
+      decision = await reserve(index);
+      if (groq && hasNext && (decision == "provider_minute" || decision == "provider_day"))
+      {
+          selectProvider(nextIndex);
+          report("Trying backup quiz model", 0);
+          continue;
+      }
   }
   if (decision != "ok")
       throw decision switch
       {
           "minute" => new AiBudgetException(429, "AI budget is busy. Wait 35 seconds before retrying."),
+          "provider_minute" => new AiBudgetException(429, "AI provider is temporarily busy. Try again shortly."),
+          "provider_day" => new AiBudgetException(429, "The available AI provider allowance is exhausted. Use a saved reviewer or try later."),
           "user" => new AiBudgetException(429, "Your rolling 24-hour AI token allowance is too low for this batch. Try a smaller quiz or use a saved reviewer."),
           "day" => new AiBudgetException(429, "RYZO's shared rolling 24-hour AI allowance is full. Use a saved reviewer while earlier usage expires."),
           "too_large" => new AiBudgetException(422, "This quiz batch exceeds the AI budget. Request fewer questions."),
           _ => new AiBudgetException(503, "AI quota service is unavailable. Try later.")
       };
-  int index = currentProvider();
-  bool groq = index <= 0;
-  bool hasNext = !string.IsNullOrWhiteSpace(googleKey) && index < googleModels.Length;
-  int nextIndex = index < 1 ? 1 : index + 1;
   using var msg = new HttpRequestMessage(HttpMethod.Post, groq
       ? "https://api.groq.com/openai/v1/chat/completions"
       : $"https://generativelanguage.googleapis.com/v1beta/models/{googleModels[index - 1]}:generateContent");
