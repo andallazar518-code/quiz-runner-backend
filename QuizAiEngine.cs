@@ -159,7 +159,7 @@ sealed class QuizAiEngine(HttpClient quotaClient, string supabaseUrl, string? se
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", model.Key);
             request.Content = JsonContent.Create(new
             {
-                model = model.Id, temperature = 0.3, max_completion_tokens = maxCompletion,
+                model = model.Id, temperature = 0.3, max_completion_tokens = maxCompletion, reasoning_effort = "low",
                 response_format = new { type = "json_object" },
                 messages = new[] { new { role = "system", content = system }, new { role = "user", content = prompt } }
             });
@@ -172,11 +172,22 @@ sealed class QuizAiEngine(HttpClient quotaClient, string supabaseUrl, string? se
         google.Content = JsonContent.Create(new
         {
             contents = new[] { new { role = "user", parts = new[] { new { text = system + "\n\n" + prompt } } } },
-            generationConfig = model.Id.StartsWith("gemma-", StringComparison.Ordinal)
-                ? (object)new { temperature = 0.3, maxOutputTokens = maxCompletion }
-                : new { temperature = 0.3, maxOutputTokens = maxCompletion, responseMimeType = "application/json" }
+            generationConfig = GoogleConfig(model.Id, maxCompletion)
         });
         return google;
+    }
+
+    private static Dictionary<string, object> GoogleConfig(string id, int maxCompletion)
+    {
+        var config = new Dictionary<string, object>
+        {
+            ["temperature"] = 0.3,
+            ["maxOutputTokens"] = maxCompletion
+        };
+        bool gemma = id.StartsWith("gemma-", StringComparison.Ordinal);
+        if (!gemma) config["responseMimeType"] = "application/json";
+        config["thinkingConfig"] = new { thinkingLevel = gemma || id == "gemini-3.5-flash-lite" ? "MINIMAL" : "LOW" };
+        return config;
     }
 
     private static int? ReadUsage(JsonElement root, bool groq)
