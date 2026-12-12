@@ -363,12 +363,20 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
     }
     Report(questions.Count,"Validating questions");
     Console.WriteLine($"Quiz progress: {questions.Count}/{count} validated questions.");
-    if (questions.Count == countBeforeBatch &&
-        !string.IsNullOrWhiteSpace(googleKey) && providerIndex < GoogleQuizModels().Length)
+    if (questions.Count == countBeforeBatch)
     {
-        providerIndex++;
-        batch--;
-        Report(questions.Count, "Trying backup quiz model");
+        if (!string.IsNullOrWhiteSpace(googleKey) && providerIndex < GoogleQuizModels().Length)
+        {
+            providerIndex++;
+            batch--;
+            Report(questions.Count, "Trying backup quiz model");
+        }
+        else
+        {
+            failureStatus = 422;
+            warning = "No additional supported questions were returned by the available models.";
+            break;
+        }
     }
    }catch(AiBudgetException ex){failureStatus=ex.Status;warning=ex.Message;break;}
    catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -376,6 +384,7 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
    {
        failureStatus = 503;
        warning = "The quiz generator took too long to respond. Try again or request fewer questions.";
+       break;
    }
    catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException or
        KeyNotFoundException or InvalidOperationException or IndexOutOfRangeException)
@@ -383,13 +392,13 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
        Console.WriteLine($"Quiz provider response failed ({ex.GetType().Name}).");
        failureStatus = 503;
        warning = "The quiz generator could not complete a batch. Try again later.";
-       if (ex is JsonException or KeyNotFoundException or InvalidOperationException or IndexOutOfRangeException &&
-           !string.IsNullOrWhiteSpace(googleKey) && providerIndex < GoogleQuizModels().Length)
+       if (!string.IsNullOrWhiteSpace(googleKey) && providerIndex < GoogleQuizModels().Length)
        {
            providerIndex++;
            batch--;
            Report(questions.Count, "Trying backup quiz model");
        }
+       else break;
    }
   }
   if(questions.Count==0)return Results.Problem(string.IsNullOrEmpty(warning)?"No supported questions could be generated.":warning,statusCode:failureStatus);
@@ -422,7 +431,7 @@ static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object p
   if (decision != "ok")
       throw decision switch
       {
-          "minute" => new AiBudgetException(429, "AI minute budget is busy. Wait a minute before retrying."),
+          "minute" => new AiBudgetException(429, "AI budget is busy. Wait 35 seconds before retrying."),
           "user" => new AiBudgetException(429, "Your rolling 24-hour AI token allowance is too low for this batch. Try a smaller quiz or use a saved reviewer."),
           "day" => new AiBudgetException(429, "RYZO's shared rolling 24-hour AI allowance is full. Use a saved reviewer while earlier usage expires."),
           "too_large" => new AiBudgetException(422, "This quiz batch exceeds the AI budget. Request fewer questions."),
@@ -431,6 +440,7 @@ static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object p
   int index = currentProvider();
   bool groq = index <= 0;
   bool hasNext = !string.IsNullOrWhiteSpace(googleKey) && index < googleModels.Length;
+  int nextIndex = index < 1 ? 1 : index + 1;
   using var msg = new HttpRequestMessage(HttpMethod.Post, groq
       ? "https://api.groq.com/openai/v1/chat/completions"
       : $"https://generativelanguage.googleapis.com/v1beta/models/{googleModels[index - 1]}:generateContent");
@@ -456,9 +466,10 @@ static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object p
   if (hasNext) attempt.CancelAfter(TimeSpan.FromSeconds(25));
   try { response = await client.SendAsync(msg, attempt.Token); }
   catch (Exception ex) when (hasNext && !ct.IsCancellationRequested &&
-      ex is HttpRequestException or OperationCanceledException)
+      ex is HttpRequestException or IOException or OperationCanceledException)
   {
-      selectProvider(index + 1);
+      Console.WriteLine($"Quiz fallback: {(groq ? "Groq" : googleModels[index - 1])} {ex.GetType().Name}.");
+      selectProvider(nextIndex);
       report("Trying backup quiz model", 0);
       continue;
   }
@@ -469,10 +480,10 @@ static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object p
       selectProvider(-1);
       continue;
   }
-  if (hasNext &&
-      (status is 404 or 429 or 500 or 502 or 503 or 504 || (groq && status is 401 or 403))) {
+  if (hasNext && (status is 400 or 401 or 403 or 404 or 408 or 422 or 429 or 500 or 502 or 503 or 504)) {
+   Console.WriteLine($"Quiz fallback: {(groq ? "Groq" : googleModels[index - 1])} HTTP {status}.");
    response.Dispose();
-   selectProvider(index + 1);
+   selectProvider(nextIndex);
    report("Trying backup quiz model", 0);
    continue;
   }
