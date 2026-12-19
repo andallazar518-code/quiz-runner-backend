@@ -18,10 +18,16 @@ jobs:
           set -euo pipefail
           docker build --pull --tag ryzo-net10-preview:local .
           docker run --rm --entrypoint dotnet ryzo-net10-preview:local --list-runtimes | grep -E 'Microsoft.AspNetCore.App 10\.'
-          cid=$(docker run -d --rm -e PORT=10000 -p 127.0.0.1:10000:10000 ryzo-net10-preview:local)
-          trap 'docker stop "$cid" >/dev/null 2>&1 || true' EXIT
+          cid=$(docker run -d -e PORT=10000 -p 127.0.0.1:10000:10000 ryzo-net10-preview:local)
+          trap 'code=$?; if [ "$code" -ne 0 ]; then docker logs "$cid"; fi; docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
           base=http://127.0.0.1:10000
-          curl --retry 12 --retry-delay 1 --retry-connrefused --max-time 3 -fsS "$base/health" | python3 -c 'import json,sys; assert json.load(sys.stdin)["status"] == "ok"'
+          health="$RUNNER_TEMP/ryzo-health.json"
+          for attempt in $(seq 1 30); do
+            if curl --max-time 2 -fsS "$base/health" -o "$health"; then break; fi
+            test "$(docker inspect --format '{{.State.Running}}' "$cid")" = true
+            sleep 1
+          done
+          python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["status"] == "ok"' "$health"
           curl --max-time 5 -fsS "$base/auth/confirmed" -o "$RUNNER_TEMP/ryzo-confirmation.html"
           grep -q 'Return to RYZO' "$RUNNER_TEMP/ryzo-confirmation.html"
           unauth=$(curl --max-time 5 -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' --data '{}' "$base/quiz")
