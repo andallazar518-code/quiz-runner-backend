@@ -1,0 +1,29 @@
+name: RYZO .NET 10 isolated container check
+on:
+  push:
+    branches: [ryzo/dotnet10-container-check-20261219]
+permissions:
+  contents: read
+jobs:
+  container-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build and smoke-test without cloud credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --pull --tag ryzo-net10-preview:local .
+          docker run --rm --entrypoint dotnet ryzo-net10-preview:local --list-runtimes | grep -E 'Microsoft.AspNetCore.App 10\.'
+          cid=$(docker run -d --rm -e PORT=10000 -p 127.0.0.1:10000:10000 ryzo-net10-preview:local)
+          trap 'docker stop "$cid" >/dev/null 2>&1 || true' EXIT
+          base=http://127.0.0.1:10000
+          curl --retry 12 --retry-delay 1 --retry-connrefused --max-time 3 -fsS "$base/health" | python3 -c 'import json,sys; assert json.load(sys.stdin)["status"] == "ok"'
+          curl --max-time 5 -fsS "$base/auth/confirmed" -o "$RUNNER_TEMP/ryzo-confirmation.html"
+          grep -q 'Return to RYZO' "$RUNNER_TEMP/ryzo-confirmation.html"
+          unauth=$(curl --max-time 5 -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' --data '{}' "$base/quiz")
+          test "$unauth" = 503
+          echo 'PASS: Linux build, ASP.NET Core 10, health, confirmation landing, and no-credentials behavior.'
