@@ -1,0 +1,128 @@
+using System.Net;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Net.Http.Json; 
+using System.Text.RegularExpressions;
+
+sealed class FakeTransport(string channel) : HttpMessageHandler
+{
+    static int reservations, externalCalls, groqCalls, quizCalls, serial;
+    static string? model;
+    static int reserved;
+    static bool expandedDenied;
+    static JsonNode? saved;
+    static string? key;
+    static string Scenario => Environment.GetEnvironmentVariable("RYZO_FIXTURE")!;
+    static HttpResponseMessage Json(object? value) => new(HttpStatusCode.OK) { Content = JsonContent.Create(value) };
+    static void Assert(bool ok, string what) { if (!ok) throw new Exception("TEST FAIL " + what); }
+
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage msg, CancellationToken ct)
+    {
+        var uri = msg.RequestUri!;
+        if (channel == "db")
+        {
+            Assert(uri.Host == "database.invalid", "database host");
+            if (uri.AbsolutePath.EndsWith("/user"))
+                return Json(new { id = "11111111-1111-1111-1111-111111111111" });
+            using var body = JsonDocument.Parse(await msg.Content!.ReadAsStringAsync(ct));
+            var b = body.RootElement;
+            if (uri.AbsolutePath.EndsWith("/ryzo_quiz_checkpoint_get209"))
+            {
+                quizCalls++;
+                string? next = b.GetProperty("p_cache_key").GetString();
+                Assert(key is null || key == next, "checkpoint key changed");
+                key = next;
+                return Json(new { allowed = true, items = saved ?? new JsonArray() });
+            }
+            if (uri.AbsolutePath.EndsWith("/reserve_ai_generation"))
+            {
+                Console.WriteLine("FIXTURE generation reservation");
+                Assert(b.GetProperty("p_question_count").GetInt32() == 30, "whole generation count");
+                return Json(true);
+            }
+            if (uri.AbsolutePath.EndsWith("/ryzo_ai_reserve220"))
+            {
+                model = b.GetProperty("p_model").GetString();
+                string? provider = b.GetProperty("p_provider").GetString();
+                reserved = b.GetProperty("p_tokens").GetInt32();
+                int input = b.GetProperty("p_input_tokens").GetInt32();
+                Assert(input < reserved && input > 0 && reserved <= 12000, "input reservation");
+                if (model == "openai/gpt-oss-20b") Assert(provider == "groq" && reserved <= 7000, "Groq budget");
+                else if (model == "auto/chat:free") Assert(provider == "freeai" && reserved <= 7000, "FreeAI budget");
+                else if (model!.StartsWith("gemma-")) Assert(provider == "google" && reserved <= 7000, "Gemma budget");
+                else Assert(provider == "google" && model!.StartsWith("gemini-"), "provider/model identity");
+                if (Scenario == "local" && provider == "groq") { Console.WriteLine("FIXTURE local skip"); return Json("provider_day"); }
+                if (Scenario == "local" && !expandedDenied && reserved > 7000)
+                {
+                    expandedDenied = true;
+                    Console.WriteLine("FIXTURE expanded denied");
+                    return Json("user");
+                }
+                reservations++;
+                return Json("ok");
+            }
+            if (uri.AbsolutePath.EndsWith("/ryzo_ai_settle220"))
+            {
+                Assert(b.GetProperty("p_actual_tokens").GetInt32() == 1200, "actual total");
+                Assert(b.GetProperty("p_actual_input_tokens").GetInt32() == 320, "actual input matches provider");
+                Console.WriteLine("FIXTURE settled");
+                return Json(true);
+            }
+            if (uri.AbsolutePath.EndsWith("/ryzo_quiz_checkpoint_put220"))
+            {
+                Assert(b.GetProperty("p_requested_count").GetInt32() == 30, "checkpoint target");
+                Assert(b.GetProperty("p_cache_key").GetString() == key, "checkpoint owner/key");
+                saved = JsonNode.Parse(b.GetProperty("p_items").GetRawText());
+                return Json(true);
+            }
+            throw new Exception("Unexpected database RPC " + uri.AbsolutePath);
+        }
+        Assert(++externalCalls == reservations, "upstream call lacked reservation");
+        using var payload = JsonDocument.Parse(await msg.Content!.ReadAsStringAsync(ct));
+        bool google = uri.Host == "generativelanguage.googleapis.com";
+        if (google)
+        {
+            Assert(uri.AbsolutePath == "/v1beta/models/" + model + ":generateContent", "Google model URL");
+            var format = payload.RootElement.GetProperty("generationConfig").TryGetProperty("responseMimeType", out _);
+            Assert(format == !model!.StartsWith("gemma-"), "JSON response option");
+            if (model is "gemini-helium" or "gemma-4-26b-a4b-it")
+                Assert(payload.RootElement.GetProperty("generationConfig").GetProperty("thinkingConfig").GetProperty("thinkingLevel").GetString()=="minimal","thinking setting");
+        }
+        else
+        {
+            Assert(uri.Host is "api.groq.com" or "www.freeai.com", "Provider host");
+            Assert(payload.RootElement.GetProperty("model").GetString() == model, "Chat model");
+        }
+        Console.WriteLine($"FIXTURE upstream {model} {reserved}");
+        string prompt = google ? payload.RootElement.GetProperty("contents")[0].GetProperty("parts")[0].GetProperty("text").GetString()! :
+            payload.RootElement.GetProperty("messages")[1].GetProperty("content").GetString()!;
+        var pages = Regex.Matches(prompt, @"\[PAGE (\d+)\]");
+        Assert(pages.Count is >0 and <=4, "excerpt count");
+        Assert(reserved <= 7000 || (model!.StartsWith("gemini-") && pages.Count==4), "expanded context model");
+        if (Scenario=="full" && model=="openai/gpt-oss-20b" && ++groqCalls==2)
+            return new(HttpStatusCode.TooManyRequests);
+        if (Scenario=="resume" && quizCalls==1 && externalCalls>1)
+            return new(HttpStatusCode.ServiceUnavailable);
+        if ((Scenario is "chain" or "permanent") && model!="auto/chat:free")
+            return new(Scenario=="chain" ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.Forbidden);
+        int page = int.Parse(pages[0].Groups[1].Value);
+        if (Scenario == "scope" && externalCalls == 1)
+        {
+            var included = pages.Select(m=>int.Parse(m.Groups[1].Value)).ToHashSet();
+            page = Enumerable.Range(1, 18).First(i=>!included.Contains(i));
+            Console.WriteLine("FIXTURE invented source scope");
+        }
+        Assert(prompt.Contains("Every lantern in this hall glows blue."), "question evidence included");
+        var batch = Enumerable.Range(serial+1, 10).Select(i => new {
+            question = $"What color is lantern number {i}?", difficulty = "Easy",
+            answers = new [] {"Blue","Yellow","Green"}, correct = 0,
+            explanation = "The study notes say blue.", sourcePage = page,
+            evidence = "Every lantern in this hall glows blue."
+        }).ToArray();
+        serial += 10;
+        string content = JsonSerializer.Serialize(new {questions = batch});
+        return google ? Json(new { candidates = new[] {new { content = new { parts = new[] {new { text = content }} } } },
+            usageMetadata = new {totalTokenCount=1200,promptTokenCount=320}}) :
+            Json(new { choices = new[] {new {message = new {content}}}, usage = new { total_tokens=1200,prompt_tokens=320 } });
+    }
+}

@@ -215,17 +215,17 @@ jobs:
           Check(denied.HasValue && !denied.Value.Allowed,"access denial ignored");
           handler.Status=503;
           Check(await LoadQuizCheckpointAsync(owner,cacheKey,CancellationToken.None)==null,"unavailable read not handled");
-          Check(!await SaveQuizCheckpointAsync(owner,cacheKey,[item]),"unavailable write falsely reported saved");
+          Check(!await SaveQuizCheckpointAsync(owner,cacheKey,[item],30),"unavailable write falsely reported saved");
           handler.Status=200;handler.Result="true";
-          Check(await SaveQuizCheckpointAsync(owner,cacheKey,[item]),"valid write failed");
-          Check(handler.Path.EndsWith("ryzo_quiz_checkpoint_put209"),"wrong write endpoint");
+          Check(await SaveQuizCheckpointAsync(owner,cacheKey,[item],30),"valid write failed");
+          Check(handler.Path.EndsWith("ryzo_quiz_checkpoint_put220"),"wrong write endpoint");
           using(var body=JsonDocument.Parse(handler.Body))
           {
               Check(body.RootElement.GetProperty("p_user_id").GetGuid()==owner,"wrong write owner");
               Check(body.RootElement.GetProperty("p_items")[0].GetProperty("correct").GetInt32()==1,"stored answer changed");
           }
           handler.Result="false";
-          Check(!await SaveQuizCheckpointAsync(owner,cacheKey,[item]),"rejected write falsely reported saved");
+          Check(!await SaveQuizCheckpointAsync(owner,cacheKey,[item],30),"rejected write falsely reported saved");
           handler.Result="{}";
           Check(await LoadQuizCheckpointAsync(owner,cacheKey,CancellationToken.None)==null,"invalid response accepted");
           Console.WriteLine("PASS checkpoint recovery, owner and key binding, access denial, and write failure handling");
