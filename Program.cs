@@ -16,6 +16,8 @@ var port = Environment.GetEnvironmentVariable("PORT") ?? "10000";
 builder.WebHost.UseUrls($"http://0.0.0.0:{port}");
 builder.WebHost.ConfigureKestrel(o=>o.Limits.MaxRequestBodySize=22*1024*1024);
 builder.Services.AddHttpClient("groq", c=>c.Timeout=TimeSpan.FromSeconds(75));
+builder.Services.AddHttpClient("freeai", c => c.Timeout = TimeSpan.FromSeconds(25))
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 var app=builder.Build();
 // Quiz generation is serialized; keep provider cooldowns between requests in this process.
 var providerBlockedUntil = new Dictionary<int, DateTimeOffset>();
@@ -163,6 +165,9 @@ async Task<bool> SaveQuizCheckpointAsync(Guid userId, string checkpointKey, Item
 
 var key=Environment.GetEnvironmentVariable("GROQ_API_KEY");
  var googleKey=Environment.GetEnvironmentVariable("GOOGLE_AI_API_KEY");
+ var freeAiKey = string.Equals(Environment.GetEnvironmentVariable("RYZO_FREEAI_ENABLED"), "true", StringComparison.OrdinalIgnoreCase)
+     ? Environment.GetEnvironmentVariable("FREEAI_API_KEY")?.Trim() : null;
+ if (freeAiKey?.StartsWith("fai_", StringComparison.Ordinal) != true) freeAiKey = null;
  var legacyGroqKey = string.IsNullOrWhiteSpace(googleKey)
      ? Environment.GetEnvironmentVariable("GROQ_API_KEY_2") : null;
  if (string.IsNullOrWhiteSpace(key)) key = legacyGroqKey;
@@ -353,6 +358,7 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
   var seen = new HashSet<string>(questions.Select(q => QuestionKey(q.question)), StringComparer.OrdinalIgnoreCase);
   var client=factory.CreateClient("groq");string warning="";
   int providerIndex = string.IsNullOrWhiteSpace(key) ? 1 : 0;
+  using var freeAiClient = freeAiKey is null ? null : factory.CreateClient("freeai");
   int batches=(count-questions.Count+batchSize-1)/batchSize; int maxAttempts=batches+1; int failureStatus=422;
   var usedPages = questions.Select(q => q.sourcePage).ToHashSet();
   var freshExcerpts = chunks.Where(excerpt => !usedPages.Contains(excerpt.page)).ToArray();
@@ -393,7 +399,7 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
     Guid reservationId = Guid.Empty;
     using var response = await SendQuizAsync(client, payload, key, googleKey, legacyGroqKey, systemPrompt, userPrompt, maxCompletion, ct,
         (phase, wait) => Report(questions.Count, phase, wait), () => { reservationId = Guid.NewGuid(); return ReserveProviderAttemptAsync(userId, reserved, reservationId, ct); },
-        () => providerIndex, index => providerIndex = index, providerBlockedUntil);
+        () => providerIndex, index => providerIndex = index, providerBlockedUntil, freeAiClient, freeAiKey);
     if (!response.IsSuccessStatusCode)
     {
         Console.WriteLine($"Quiz provider returned HTTP {(int)response.StatusCode}.");
@@ -404,12 +410,13 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
         break;
     }
     using var doc=JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
-    if (TryReadActualTokens(doc.RootElement, providerIndex <= 0, out int used))
+    bool usesChatCompletions = providerIndex <= 0 || providerIndex == FreeAiProviderIndex();
+    if (TryReadActualTokens(doc.RootElement, usesChatCompletions, out int used))
     {
         await SettleProviderAttemptAsync(userId, reservationId, used);
         Console.WriteLine($"AI attempt reserved={reserved}; provider total_tokens={used}");
     }
-    string? content = providerIndex <= 0
+    string? content = usesChatCompletions
         ? doc.RootElement.GetProperty("choices")[0].GetProperty("message").GetProperty("content").GetString()
         : string.Concat(doc.RootElement.GetProperty("candidates")[0].GetProperty("content").GetProperty("parts")
             .EnumerateArray().Where(part => !part.TryGetProperty("thought", out var thought) || thought.ValueKind != JsonValueKind.True)
@@ -491,10 +498,12 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
 });
 app.Run();
 static string[] GoogleQuizModels() => ["gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemma-4-31b-it"];
+static int FreeAiProviderIndex() => GoogleQuizModels().Length + 1;
+static bool IsTransientProviderStatus(int status) => status is 408 or 429 or 500 or 502 or 503 or 504;
 static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object payload, string? groqKey, string? googleKey, string? legacyGroqKey,
  string systemPrompt, string userPrompt, int maxCompletion, CancellationToken ct,
  Action<string,double> report, Func<Task<string>> reserve, Func<int> currentProvider, Action<int> selectProvider,
- Dictionary<int,DateTimeOffset>? blockedUntil = null)
+ Dictionary<int,DateTimeOffset>? blockedUntil = null, HttpClient? freeAiClient = null, string? freeAiKey = null)
 {
  string[] googleModels = GoogleQuizModels();
  blockedUntil ??= new Dictionary<int,DateTimeOffset>();
@@ -502,8 +511,12 @@ static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object p
   ct.ThrowIfCancellationRequested();
   int index = currentProvider();
   bool groq = index <= 0;
-  bool hasNext = !string.IsNullOrWhiteSpace(googleKey) && index < googleModels.Length;
-  int nextIndex = index < 1 ? 1 : index + 1;
+  int freeIndex = FreeAiProviderIndex();
+  bool freeAi = index == freeIndex;
+  bool hasGoogleNext = !string.IsNullOrWhiteSpace(googleKey) && index < googleModels.Length;
+  bool hasFreeNext = index < freeIndex && freeAiClient is not null && !string.IsNullOrWhiteSpace(freeAiKey);
+  bool hasNext = hasGoogleNext || hasFreeNext;
+  int nextIndex = hasGoogleNext ? Math.Max(index + 1, 1) : freeIndex;
   int bucket = groq ? 0 : index;
   if (blockedUntil.TryGetValue(bucket, out var until))
   {
@@ -530,10 +543,22 @@ static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object p
           "too_large" => new AiBudgetException(422, "This quiz batch exceeds the AI budget. Request fewer questions."),
           _ => new AiBudgetException(503, "AI quota service is unavailable. Try later.")
       };
-  using var msg = new HttpRequestMessage(HttpMethod.Post, groq
+  using var msg = new HttpRequestMessage(HttpMethod.Post, freeAi
+      ? "https://www.freeai.com/api/v1/chat/completions" : groq
       ? "https://api.groq.com/openai/v1/chat/completions"
       : $"https://generativelanguage.googleapis.com/v1beta/models/{googleModels[index - 1]}:generateContent");
-  if (groq)
+  if (freeAi)
+  {
+      msg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", freeAiKey);
+      msg.Content = JsonContent.Create(new
+      {
+          model = "auto/chat:free",
+          max_completion_tokens = maxCompletion,
+          response_format = new { type = "json_object" },
+          messages = new[] { new { role = "system", content = systemPrompt }, new { role = "user", content = userPrompt } }
+      });
+  }
+  else if (groq)
   {
       msg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", index == -1 ? legacyGroqKey : groqKey);
       msg.Content = JsonContent.Create(payload);
@@ -553,7 +578,7 @@ static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object p
   HttpResponseMessage response;
   using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
   if (hasNext) attempt.CancelAfter(TimeSpan.FromSeconds(25));
-  try { response = await client.SendAsync(msg, attempt.Token); }
+  try { response = await (freeAi ? freeAiClient! : client).SendAsync(msg, attempt.Token); }
   catch (Exception ex) when (hasNext && !ct.IsCancellationRequested &&
       ex is HttpRequestException or IOException or OperationCanceledException)
   {
@@ -564,14 +589,15 @@ static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object p
   }
   int status=(int)response.StatusCode;
   if (status == 429 || (status == 503 && response.Headers.RetryAfter is not null))
-      blockedUntil[bucket] = await ProviderRetryUntilAsync(response, groq, DateTimeOffset.UtcNow, ct);
+      blockedUntil[bucket] = await ProviderRetryUntilAsync(response, groq || freeAi, DateTimeOffset.UtcNow, ct);
   if (index == 0 && status == 401 && !string.IsNullOrWhiteSpace(legacyGroqKey) && legacyGroqKey != groqKey)
   {
       response.Dispose();
       selectProvider(-1);
       continue;
   }
-  if (hasNext && (status is 400 or 401 or 403 or 404 or 408 or 422 or 429 or 500 or 502 or 503 or 504)) {
+  if ((hasGoogleNext && status is 400 or 401 or 403 or 404 or 422) ||
+      (hasNext && IsTransientProviderStatus(status))) {
    Console.WriteLine($"Quiz fallback: {(groq ? "Groq" : googleModels[index - 1])} HTTP {status}.");
    response.Dispose();
    selectProvider(nextIndex);
