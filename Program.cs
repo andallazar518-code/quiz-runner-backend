@@ -83,29 +83,14 @@ app.Use(async (context, next) =>
     await next(context);
 });
 
-async Task<bool?> ReserveAiUsageAsync(Guid userId, int count, CancellationToken ct)
-{
-    try
-    {
-        using var message = new HttpRequestMessage(HttpMethod.Post, supabaseUrl + "/rest/v1/rpc/reserve_ai_generation");
-        message.Headers.Add("apikey", secretKey!);
-        message.Content = JsonContent.Create(new { p_user_id = userId, p_question_count = count });
-        using var response = await supabase.SendAsync(message, ct);
-        if (!response.IsSuccessStatusCode) return null;
-        return JsonSerializer.Deserialize<bool>(await response.Content.ReadAsStringAsync(ct));
-    }
-    catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-    catch { return null; }
-}
-
 // Service-role RPC, fail closed on unavailable quota store. No client-supplied usage estimates.
-async Task<string> ReserveProviderAttemptAsync(Guid userId, int tokens, int inputTokens, Guid reservationId, string provider, string model, CancellationToken ct)
+async Task<string> ReserveProviderAttemptAsync(Guid userId, int tokens, int inputTokens, Guid reservationId, string provider, string model, bool newGeneration, int questionCount, CancellationToken ct)
 {
     try
     {
-        using var msg = new HttpRequestMessage(HttpMethod.Post, supabaseUrl + "/rest/v1/rpc/ryzo_ai_reserve220");
+        using var msg = new HttpRequestMessage(HttpMethod.Post, supabaseUrl + "/rest/v1/rpc/ryzo_ai_reserve221");
         msg.Headers.Add("apikey", secretKey!);
-        msg.Content = JsonContent.Create(new { p_user_id = userId, p_tokens = tokens, p_input_tokens = inputTokens, p_reservation_id = reservationId, p_provider = provider, p_model = model });
+        msg.Content = JsonContent.Create(new { p_user_id = userId, p_tokens = tokens, p_input_tokens = inputTokens, p_reservation_id = reservationId, p_provider = provider, p_model = model, p_new_generation = newGeneration, p_question_count = questionCount });
         using var response = await supabase.SendAsync(msg, ct);
         if (!response.IsSuccessStatusCode) return "unavailable";
         return JsonSerializer.Deserialize<string>(await response.Content.ReadAsStringAsync(ct)) ?? "unavailable";
@@ -348,18 +333,13 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
   }
   if (previouslyApproved.Length >= count)
       return Results.Ok(new { questions = previouslyApproved, warning = "Loaded from server cache; no new AI generation." });
-  if (previouslyApproved.Length == 0)
-  {
-      var allowed = await ReserveAiUsageAsync(userId, count, ct);
-      if (allowed is null) return Results.Problem("AI usage service unavailable.", statusCode:503);
-      if (allowed == false) return Results.Problem("Daily AI generation limit reached.", statusCode:429);
-  }
+  bool generationReserved = previouslyApproved.Length > 0;
   var questions = new List<Item>(previouslyApproved);
   var seen = new HashSet<string>(questions.Select(q => QuestionKey(q.question)), StringComparer.OrdinalIgnoreCase);
   var client=factory.CreateClient("groq");string warning="";
   int providerIndex = string.IsNullOrWhiteSpace(key) ? 1 : 0;
   using var freeAiClient = freeAiKey is null ? null : factory.CreateClient("freeai");
-  int batches=(count-questions.Count+batchSize-1)/batchSize; int maxAttempts=batches+1; int failureStatus=422;
+  int batches=(count-questions.Count+batchSize-1)/batchSize; int maxAttempts=batches+2; int failureStatus=422;
   // Select from unseen excerpts first, rotating documents and avoiding the pages
   // already used as evidence if alternatives exist.
   var usedPages = questions.Select(q => q.sourcePage).ToHashSet();
@@ -376,6 +356,7 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
    int reserved = 0;
    Report(questions.Count,"Generating questions");
    int countBeforeBatch = questions.Count;
+   bool canRecoverFinalGemmaContent = false;
    try {
     Guid reservationId = Guid.Empty;
     (string prompt, int completion, object payload, Func<Task<string>> reserve, bool expanded) Prepare(int index, bool compact)
@@ -401,9 +382,13 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
         if (reserved > cap) throw new AiBudgetException(422, "Source prompt exceeds safe AI budget.");
         var payload = new {model="openai/gpt-oss-20b",temperature=0.3,max_completion_tokens=completion,response_format=new {type="json_object"},messages=new[]{new {role="system",content=systemPrompt},new {role="user",content=prompt}}};
         int totalEstimate = reserved;
-        return (prompt, completion, payload, () => {
+        return (prompt, completion, payload, async () => {
             reservationId = Guid.NewGuid();
-            return ReserveProviderAttemptAsync(userId, totalEstimate, inputEstimate, reservationId, provider, model, ct);
+            // Database reserves the first eligible upstream attempt and daily generation atomically.
+            string decision = await ReserveProviderAttemptAsync(userId, totalEstimate, inputEstimate, reservationId,
+                provider, model, !generationReserved, count, ct);
+            if (decision == "ok") generationReserved = true;
+            return decision;
         }, expanded);
     }
     using var response = await SendQuizAsync(client, new { }, key, googleKey, legacyGroqKey, systemPrompt, "", 0, ct,
@@ -435,7 +420,12 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
     content = content?.Trim();
     if (content is not null && content.StartsWith("```") && content.EndsWith("```") && content.IndexOf('\n') is int fence && fence >= 0 && fence < content.Length - 3)
         content = content[(fence + 1)..^3].Trim();
-    var result=JsonSerializer.Deserialize<Quiz>(content??"",json);
+    canRecoverFinalGemmaContent = providerIndex == GoogleQuizModels().Length && freeAiClient is not null &&
+        !string.IsNullOrWhiteSpace(freeAiKey) && !string.IsNullOrWhiteSpace(content) &&
+        IsOrdinaryGoogleCompletion(doc.RootElement);
+    Quiz? result;
+    try { result = JsonSerializer.Deserialize<Quiz>(content??"",json); }
+    catch (JsonException) when (canRecoverFinalGemmaContent) { result = null; }
     foreach (var q in ReadValidQuestions(result, json, difficulty, chosen))
     {
         if (!seen.Add(QuestionKey(q.question))) continue;
@@ -456,7 +446,7 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
     Console.WriteLine($"Quiz progress: {questions.Count}/{count} validated questions.");
     if (questions.Count == countBeforeBatch)
     {
-        if (!string.IsNullOrWhiteSpace(googleKey) && providerIndex < GoogleQuizModels().Length)
+        if ((!string.IsNullOrWhiteSpace(googleKey) && providerIndex < GoogleQuizModels().Length) || canRecoverFinalGemmaContent)
         {
             providerIndex++;
             batch--;
@@ -575,6 +565,7 @@ static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object p
       throw decision switch
       {
           "minute" => new AiBudgetException(429, "AI budget is busy. Wait 35 seconds before retrying."),
+          "generation" => new AiBudgetException(429, "Daily AI generation limit reached."),
           "user" => new AiBudgetException(429, "Your rolling 24-hour AI token allowance is too low for this batch. Try a smaller quiz or use a saved reviewer."),
           "day" => new AiBudgetException(429, "RYZO's shared rolling 24-hour AI allowance is full. Use a saved reviewer while earlier usage expires."),
           "too_large" => new AiBudgetException(422, "This quiz batch exceeds the AI budget. Request fewer questions."),
@@ -696,13 +687,28 @@ static async Task<DateTimeOffset> ProviderRetryUntilAsync(HttpResponseMessage re
                     if (retry is null) until = bodyUntil.Value;
                     else if (bodyUntil.Value > until) until = bodyUntil.Value;
                 }
-                if (daily && now.AddHours(24) > until) until = now.AddHours(24);
+                if (daily)
+                {
+                    var reset = NextGoogleQuotaReset(now);
+                    if (reset > until) until = reset;
+                }
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or HttpRequestException or IOException) { }
     }
     return until < now.AddSeconds(1) ? now.AddSeconds(1) : until;
+}
+// Google documents calendar-day RPD quotas in Pacific time. Keep any longer
+// upstream Retry-After; if time-zone data is unavailable, fail conservative.
+static DateTimeOffset NextGoogleQuotaReset(DateTimeOffset now)
+{
+    if (!TimeZoneInfo.TryFindSystemTimeZoneById("America/Los_Angeles", out var zone) &&
+        !TimeZoneInfo.TryFindSystemTimeZoneById("Pacific Standard Time", out zone))
+        return now.AddHours(24);
+    var pacificNow = TimeZoneInfo.ConvertTime(now, zone!);
+    var localMidnight = pacificNow.Date.AddDays(1);
+    return new DateTimeOffset(TimeZoneInfo.ConvertTimeToUtc(localMidnight, zone!)).AddSeconds(5);
 }
 static bool TryReadActualTokens(JsonElement root, bool groq, out int tokens)
 {
@@ -721,6 +727,29 @@ static int? ReadActualInputTokens(JsonElement root, bool chat, int total)
         usage.TryGetProperty(chat ? "prompt_tokens" : "promptTokenCount", out var input) &&
         input.ValueKind == JsonValueKind.Number && input.TryGetInt32(out int count) &&
         count >= 0 && count <= total ? count : null;
+}
+static bool IsOrdinaryGoogleCompletion(JsonElement root)
+{
+    if (root.ValueKind != JsonValueKind.Object) return false;
+    if (root.TryGetProperty("promptFeedback", out var feedback) &&
+        (feedback.ValueKind != JsonValueKind.Object || feedback.TryGetProperty("blockReason", out _) ||
+         !NoBlockedRatings(feedback)))
+        return false;
+    if (!root.TryGetProperty("candidates",out var candidates) || candidates.ValueKind != JsonValueKind.Array ||
+         candidates.GetArrayLength() != 1) return false;
+    var candidate = candidates[0];
+    if (candidate.ValueKind != JsonValueKind.Object ||
+        !candidate.TryGetProperty("finishReason",out var finish) || finish.ValueKind != JsonValueKind.String ||
+        finish.GetString() is not ("STOP" or "MAX_TOKENS")) return false;
+    return NoBlockedRatings(candidate);
+
+    static bool NoBlockedRatings(JsonElement owner)
+    {
+        if (!owner.TryGetProperty("safetyRatings",out var ratings)) return true;
+        if (ratings.ValueKind != JsonValueKind.Array) return false;
+        return ratings.EnumerateArray().All(rating => rating.ValueKind == JsonValueKind.Object &&
+            (!rating.TryGetProperty("blocked",out var blocked) || blocked.ValueKind == JsonValueKind.False));
+    }
 }
 static string Normalize(string s)=>Regex.Replace(s.Trim(),@"\s+"," ");
 static string QuestionKey(string s)=>Normalize(s).ToLowerInvariant().TrimEnd('?','!','.', ' ');

@@ -21,6 +21,14 @@ cases = {
     "chain": ([30], [200], 10, 3),
     "permanent": ([0], [503], 7, 0),
     "scope": ([30], [200], 4, 4),
+    "all-local": ([0], [429], 0, 0),
+    "generation-denied": ([0], [429], 0, 0),
+    "malformed-final": ([30], [200], 10, 4),
+    "blocked-final": ([0], [503], 7, 1),
+    "safety-final": ([0], [503], 7, 1),
+    "prompt-blocked-final": ([0], [503], 7, 1),
+    "prompt-rating-blocked-final": ([0], [503], 7, 1),
+    "recovery": ([30], [200], 5, 5),
 }
 def rewrite(s, old, new):
     assert s.count(old) == 1, old
@@ -91,7 +99,8 @@ with tempfile.TemporaryDirectory() as folder:
             logf.seek(0)
             log=logf.read()
             assert "TEST FAIL" not in log,log
-            assert log.count("FIXTURE generation reservation")==1,log
+            charges = 0 if case in ("all-local", "generation-denied") else 1
+            assert log.count("FIXTURE generation reservation")==charges,log
             assert log.count("FIXTURE upstream ")==attempts,log
             assert log.count("FIXTURE settled")==settled,log
             if case=="local":
@@ -104,4 +113,4 @@ with tempfile.TemporaryDirectory() as folder:
             if case=="chain":
                 order=[line.split()[2] for line in log.splitlines() if line.startswith("FIXTURE upstream")]
                 assert order[:8]==["openai/gpt-oss-20b","gemini-3.5-flash-lite","gemini-3.1-flash-lite","gemini-4-hydrogen","gemini-helium","gemma-4-31b-it","gemma-4-26b-a4b-it","auto/chat:free"],order
-            print(f"PASS {case}: {lengths} answered; {attempts} attempts, {settled} settled; one generation charge")
+            print(f"PASS {case}: {lengths} answered; {attempts} attempts, {settled} settled; {charges} generation charge(s)")

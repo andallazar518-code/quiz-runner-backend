@@ -9,7 +9,7 @@ sealed class FakeTransport(string channel) : HttpMessageHandler
     static int reservations, externalCalls, groqCalls, quizCalls, serial;
     static string? model;
     static int reserved;
-    static bool expandedDenied;
+    static bool expandedDenied, generationCharged;
     static JsonNode? saved;
     static string? key;
     static string Scenario => Environment.GetEnvironmentVariable("RYZO_FIXTURE")!;
@@ -34,14 +34,13 @@ sealed class FakeTransport(string channel) : HttpMessageHandler
                 key = next;
                 return Json(new { allowed = true, items = saved ?? new JsonArray() });
             }
-            if (uri.AbsolutePath.EndsWith("/reserve_ai_generation"))
+            if (uri.AbsolutePath.EndsWith("/ryzo_ai_reserve221"))
             {
-                Console.WriteLine("FIXTURE generation reservation");
+                bool newGeneration = b.GetProperty("p_new_generation").GetBoolean();
+                Assert(newGeneration == !generationCharged, "atomic generation toggle");
                 Assert(b.GetProperty("p_question_count").GetInt32() == 30, "whole generation count");
-                return Json(true);
-            }
-            if (uri.AbsolutePath.EndsWith("/ryzo_ai_reserve220"))
-            {
+                if (Scenario == "all-local") return Json("provider_day");
+                if (Scenario == "generation-denied") return Json("generation");
                 model = b.GetProperty("p_model").GetString();
                 string? provider = b.GetProperty("p_provider").GetString();
                 reserved = b.GetProperty("p_tokens").GetInt32();
@@ -57,6 +56,11 @@ sealed class FakeTransport(string channel) : HttpMessageHandler
                     expandedDenied = true;
                     Console.WriteLine("FIXTURE expanded denied");
                     return Json("user");
+                }
+                if (newGeneration)
+                {
+                    generationCharged = true;
+                    Console.WriteLine("FIXTURE generation reservation");
                 }
                 reservations++;
                 return Json("ok");
@@ -105,6 +109,23 @@ sealed class FakeTransport(string channel) : HttpMessageHandler
             return new(HttpStatusCode.ServiceUnavailable);
         if ((Scenario is "chain" or "permanent") && model!="auto/chat:free")
             return new(Scenario=="chain" ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.Forbidden);
+        if (Scenario is "malformed-final" or "blocked-final" or "safety-final" or "prompt-blocked-final" or "prompt-rating-blocked-final")
+        {
+            if (model == "gemma-4-26b-a4b-it")
+            {
+                return Json(new {
+                    candidates = new[] {new {
+                        finishReason = Scenario == "safety-final" ? "SAFETY" : "STOP",
+                        safetyRatings = new[] {new {blocked = Scenario == "blocked-final"}},
+                        content = new {parts = new[] {new {text = "not valid JSON quiz data"}}}
+                    }},
+                    promptFeedback = Scenario == "prompt-blocked-final" ? new {blockReason = "SAFETY"} :
+                        Scenario == "prompt-rating-blocked-final" ? new {safetyRatings = new[] {new {blocked = true}}} : (object)new {},
+                    usageMetadata = new {totalTokenCount=1200,promptTokenCount=320}
+                });
+            }
+            if (model != "auto/chat:free") return new(HttpStatusCode.ServiceUnavailable);
+        }
         int page = int.Parse(pages[0].Groups[1].Value);
         if (Scenario == "scope" && externalCalls == 1)
         {
@@ -113,13 +134,19 @@ sealed class FakeTransport(string channel) : HttpMessageHandler
             Console.WriteLine("FIXTURE invented source scope");
         }
         Assert(prompt.Contains("Every lantern in this hall glows blue."), "question evidence included");
-        var batch = Enumerable.Range(serial+1, 10).Select(i => new {
+        int responseCount = 10;
+        if (Scenario == "recovery")
+        {
+            int requested = int.Parse(Regex.Match(prompt, @"Generate up to (\d+)").Groups[1].Value);
+            responseCount = Math.Min(requested, 7);
+        }
+        var batch = Enumerable.Range(serial+1, responseCount).Select(i => new {
             question = $"What color is lantern number {i}?", difficulty = "Easy",
             answers = new [] {"Blue","Yellow","Green"}, correct = 0,
             explanation = "The study notes say blue.", sourcePage = page,
             evidence = "Every lantern in this hall glows blue."
         }).ToArray();
-        serial += 10;
+        serial += responseCount;
         string content = JsonSerializer.Serialize(new {questions = batch});
         return google ? Json(new { candidates = new[] {new { content = new { parts = new[] {new { text = content }} } } },
             usageMetadata = new {totalTokenCount=1200,promptTokenCount=320}}) :

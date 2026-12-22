@@ -86,7 +86,17 @@ jobs:
           limited.Content = new StringContent("""{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"12.5s"}]}}""");
           Check(await ProviderRetryUntilAsync(limited,false,now,CancellationToken.None)==now.AddSeconds(12.5),"Google retry delay");
           limited.Content = new StringContent("""{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]}}""");
-          Check(await ProviderRetryUntilAsync(limited,false,now,CancellationToken.None)==now.AddHours(24),"daily quota suppression");
+          var winter = new DateTimeOffset(2026,12,22,3,0,0,TimeSpan.Zero);
+          Check(await ProviderRetryUntilAsync(limited,false,winter,CancellationToken.None)==new DateTimeOffset(2026,12,22,8,0,5,TimeSpan.Zero),"Pacific daily reset winter");
+          var summer = new DateTimeOffset(2027,7,1,3,0,0,TimeSpan.Zero);
+          Check(await ProviderRetryUntilAsync(limited,false,summer,CancellationToken.None)==new DateTimeOffset(2027,7,1,7,0,5,TimeSpan.Zero),"Pacific daily reset summer");
+          var fall = new DateTimeOffset(2027,11,7,7,1,0,TimeSpan.Zero);
+          Check(await ProviderRetryUntilAsync(limited,false,fall,CancellationToken.None)==new DateTimeOffset(2027,11,8,8,0,5,TimeSpan.Zero),"Pacific 25-hour fall-back day");
+          var spring = new DateTimeOffset(2027,3,14,8,1,0,TimeSpan.Zero);
+          Check(await ProviderRetryUntilAsync(limited,false,spring,CancellationToken.None)==new DateTimeOffset(2027,3,15,7,0,5,TimeSpan.Zero),"Pacific 23-hour spring-forward day");
+          limited.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromHours(10));
+          Check(await ProviderRetryUntilAsync(limited,false,winter,CancellationToken.None)==winter.AddHours(10),"longer upstream retry preserved");
+          limited.Headers.RetryAfter = null;
           limited.Content = new StringContent("not json");
           Check(await ProviderRetryUntilAsync(limited,false,now,CancellationToken.None)==now.AddSeconds(60),"malformed provider response");
           Console.WriteLine("PASS provider retry signals and conservative daily suppression");
