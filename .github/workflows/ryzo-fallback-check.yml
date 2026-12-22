@@ -50,16 +50,21 @@ jobs:
           }
           const string g = "api.groq.com/openai/v1/chat/completions";
           const string a = "generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent";
+          const string a2 = "generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent";
           const string b = "generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent";
+          const string h = "generativelanguage.googleapis.com/v1beta/models/gemini-helium:generateContent";
           const string c = "generativelanguage.googleapis.com/v1beta/models/gemma-4-31b-it:generateContent";
+          const string c2 = "generativelanguage.googleapis.com/v1beta/models/gemma-4-26b-a4b-it:generateContent";
           await RunCase("primary success", [200], [g]);
-          await RunCase("429 then Google 400 and 403", [429,400,403,200], [g,a,b,c]);
-          await RunCase("temporary service failure and network exception", [503,-1,200], [g,a,b]);
-          await RunCase("Google-only fallback", [401,200], [a,b], 1);
-          await RunCase("all models exhausted", [429,429,429,429], [g,a,b,c], final:429);
+          await RunCase("429 then Google 400 and 403", [429,400,403,200], [g,a,a2,b]);
+          await RunCase("temporary service failure and network exception", [503,-1,200], [g,a,a2]);
+          await RunCase("Google-only fallback", [401,200], [a,a2], 1);
+          await RunCase("all models exhausted", [429,429,429,429,429,429,429], [g,a,a2,b,h,c,c2], final:429);
+          await RunCase("all earlier models fail, Gemma 26B succeeds", [429,429,429,429,429,429,200], [g,a,a2,b,h,c,c2]);
+          await RunCase("Helium succeeds before Gemma", [503,503,503,503,200], [g,a,a2,b,h]);
           await RunCase("no configured backup", [503], [g], google:false, final:503);
           await RunCase("legacy key single retry", [401,200], [g,g], google:false, legacy:"dummy-legacy");
-          await RunCase("last model fails without looping", [503], [c], 3, final:503);
+          await RunCase("last model fails without looping", [503], [c2], 6, final:503);
           var rejected = new FakeHandler([]);
           using var rejectedClient = new HttpClient(rejected);
           try
@@ -96,7 +101,7 @@ jobs:
           using var nextClient=new HttpClient(nextHandler);
           using var second=await SendQuizAsync(nextClient,new {},"dummy-groq","dummy-google",null,"s","p",1000,CancellationToken.None,(_,_)=>{},()=>{pc++;return Task.FromResult("ok");},()=>pi,i=>pi=i,blocks);
           Check(second.IsSuccessStatusCode && nextHandler.Calls.SequenceEqual(new[]{a}) && pc==1,"blocked primary consumed quota");
-          for(int i=0;i<=3;i++)blocks[i]=now.AddMinutes(5);
+          for(int i=0;i<=6;i++)blocks[i]=now.AddMinutes(5);
           pi=0;pc=0;
           var noneHandler=new FakeHandler([]);
           using var noneClient=new HttpClient(noneHandler);

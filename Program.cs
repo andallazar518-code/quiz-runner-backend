@@ -497,7 +497,7 @@ app.MapPost("/quiz", async (HttpRequest request, IHttpClientFactory factory, Can
  }finally{if(registered)progress.TryRemove(id,out _);gate.Release();}
 });
 app.Run();
-static string[] GoogleQuizModels() => ["gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemma-4-31b-it"];
+static string[] GoogleQuizModels() => ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-4-hydrogen", "gemini-helium", "gemma-4-31b-it", "gemma-4-26b-a4b-it"];
 static int FreeAiProviderIndex() => GoogleQuizModels().Length + 1;
 static bool IsTransientProviderStatus(int status) => status is 408 or 429 or 500 or 502 or 503 or 504;
 static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object payload, string? groqKey, string? googleKey, string? legacyGroqKey,
@@ -569,6 +569,8 @@ static async Task<HttpResponseMessage> SendQuizAsync(HttpClient client, object p
       bool gemma = googleModels[index - 1].StartsWith("gemma-", StringComparison.Ordinal);
       var config = new Dictionary<string, object> { ["temperature"] = 0.3, ["maxOutputTokens"] = maxCompletion };
       if (!gemma) config["responseMimeType"] = "application/json";
+      if (googleModels[index - 1] is "gemini-helium" or "gemma-4-26b-a4b-it")
+          config["thinkingConfig"] = new { thinkingLevel = "minimal" };
       msg.Content = JsonContent.Create(new
       {
           contents = new[] { new { role = "user", parts = new[] { new { text = systemPrompt + "\n\n" + userPrompt } } } },
